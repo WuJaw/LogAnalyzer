@@ -8,16 +8,36 @@ LogAnalyzer 一键发布到 GitHub Releases（只依赖标准库，不需要 gh 
      或命令行：python publish_release.py [exe路径]
   3) 脚本会提示输入 GitHub Personal Access Token（只需 classic token，勾选 repo 权限）
 
-Token 只在本机内存里用，不写入任何文件。也可先设环境变量 GITHUB_TOKEN 免去输入：
-  set GITHUB_TOKEN=ghp_xxxx
+Token 只在本机内存里用，不写入任何文件。自动获取顺序：
+  1) 环境变量 GITHUB_TOKEN
+  2) git 凭据管理器（git credential fill，本机已登录时免输入）
+  3) 都没有才提示手动输入
 """
-import os, sys, json, re, getpass, urllib.request, urllib.error
+import os, sys, json, re, getpass, subprocess, urllib.request, urllib.error
 
 REPO = 'WuJaw/LogAnalyzer'
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, 'net_log_analyzer.py')
 DEFAULT_EXE = os.path.join(HERE, 'LogAnalyzer_V1.0.exe')
 ASSET_NAME = 'LogAnalyzer.exe'   # 附件名固定，软件靠 API 拿地址，不依赖名字
+
+
+def token_from_git_credential():
+    """从本机 git 凭据管理器读取 github.com 的 token，取不到返回空串。"""
+    try:
+        p = subprocess.run(
+            ['git', 'credential', 'fill'],
+            input='protocol=https\nhost=github.com\n\n',
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True)
+        vals = {}
+        for line in p.stdout.splitlines():
+            if '=' in line:
+                k, v = line.split('=', 1)
+                vals[k.strip()] = v.strip()
+        return vals.get('password', '')
+    except Exception:
+        return ''
 
 
 def read_version():
@@ -96,6 +116,12 @@ def main():
     print('版本：%s（tag %s）' % (version, tag))
     print('附件：%s（%.1f MB）' % (exe, os.path.getsize(exe) / 1048576.0))
     token = os.environ.get('GITHUB_TOKEN', '').strip()
+    if token:
+        print('Token 来源：环境变量 GITHUB_TOKEN')
+    if not token:
+        token = token_from_git_credential()
+        if token:
+            print('Token 来源：git 凭据管理器（免输入）')
     if not token:
         print('\n需要 GitHub Personal Access Token（classic，勾选 repo 权限）。')
         token = getpass.getpass('Token: ').strip()

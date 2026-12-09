@@ -1707,13 +1707,15 @@ def download_update(url, dest, progress=None, timeout=180):
 
 
 def _write_update_bat(exe_path, new_path, pid):
-    """生成自替换脚本：等本进程退出 → 覆盖 exe → 重启 → 删自己。返回 bat 路径。"""
+    """生成自替换脚本：等本进程退出 → 旧 exe 改名 .bak → 新 exe 就位 → 重启 → 删自己。
+    bak 固定名字、每次覆盖，只留一份备份。返回 bat 路径。"""
     bat = os.path.join(tempfile.gettempdir(), '_loganalyzer_update_%d.bat' % pid)
     # 全部用绝对路径，bat 内容只用 ASCII，避免编码问题
     lines = [
         '@echo off',
         'set "OLD=%s"' % exe_path,
         'set "NEW=%s"' % new_path,
+        'set "BAK=%s.bak"' % exe_path,
         'set /a TRY=0',
         ':wait',
         'tasklist /FI "PID eq %d" 2^>nul | find /I "%d" >nul' % (pid, pid),
@@ -1723,6 +1725,7 @@ def _write_update_bat(exe_path, new_path, pid):
         'ping -n 2 127.0.0.1 >nul',
         'goto wait',
         ':replace',
+        'move /Y "%OLD%" "%BAK%" >nul',
         'move /Y "%NEW%" "%OLD%" >nul',
         'if errorlevel 1 goto giveup',
         'start "" "%OLD%"',

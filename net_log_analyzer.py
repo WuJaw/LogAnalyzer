@@ -1,0 +1,1656 @@
+# -*- coding: utf-8 -*-
+"""
+LogAnalyzer — 基站日志单标签丢包分析（GUI）
+====================================================
+功能：选日志目录 → 填标签号（自动带出应收速率，可改）→ 开始分析
+      → 导出 HTML / CSV 报表。一次只分析一个标签。
+
+日志格式（自动识别，同一目录可混放）：
+  - 老格式 PARTNO_YYYYMMDD_HH.log：行含 " RX 3E xx A1 ... 3F"；
+    基站号/小时从文件名取，一文件一基站一小时。PARTNO 也可为 COM19 等串口名。
+  - 串口格式 COMxx_YYYYMMDD_HH.log：一行一个标签块 "ble rcv: tag4 seq kind 3字节 rssi"；
+    时间戳后可为明文 "ble rcv: ..."，也可为 ASCII hex（解码后同明文）；
+    基站号取文件名里的 COM 名，只取 ble rcv 行，其它混放行不计。
+  - 新格式 YYYY-MM-DD.log[.N] 轮转日志：时间戳独立成行、hex 用 '-' 分隔；
+    只取「原始报文」行（「AP设备A1包数据」是同帧重复记录、「推送数据包」
+    是转发给引擎的变形帧，均不计）；基站号取帧内 A1 后 4 字节，
+    小时从时间戳取，同一 (基站,小时) 跨多个轮转文件合并后再展开 seq。
+
+标签输入：支持 "55 20 03 57"、"55200357"、"55-20-03-57"，
+          以及已知标签简写 "55" / "53"；其它标签需手动填每秒应收数换算的每小时应收数。
+
+口径（与参考脚本 verify_9src_loss_55_combined.py 一致，不放宽）：
+  - 只检测填入的那一个标签；其它标签不参与、不展示。
+  - 不满 1 小时的日志段整段剔除，不参与分析。
+  - 应收按该标签固定速率 × 60 分钟（完整小时段）：
+      55 20 03 57 = 960/小时（kind0 900 + kind6 60，分列展示）；
+      53 01 16 51 = 900/小时；
+      其它标签 = 用户填入的每小时应收数。
+  - 实收 = seq 展开去重后对应 kind 的包数（delta=(s-prev)%256，1<=delta<=128
+    前进 delta，>128 回绕按 +1，delta=0 重复去重）。
+  - 缺失 = 应收 - 实收；丢包率 = 缺失 / 应收。
+  - 每个基站、每个小时日志各算各的，不跨站合并/去重。全网口径。
+  - 多端互补（可选视图）：各端按 (圈号, seq) 绝对键并集，同一空口包任一端收到
+    即算收到。55 按并集后 kind 多数投票分 00/06，对比固定 900/60；
+    53 用并集键数对比固定 900/h。互补丢包率反映标签是否真丢，单端缺口多为
+    分集接收差异。
+"""
+import os, re, sys, csv, glob, html, datetime as dt, collections
+import threading, queue, json, subprocess, tempfile
+import urllib.request, urllib.error
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+# ---- 自动更新配置 ----
+# 发布新版：在 GitHub 仓库建 Release，tag 用 v<版本号>，把一个 .exe 作为附件上传。
+# 如果要换专用仓库，只改 UPDATE_REPO 一处即可。
+VERSION = '1.1'
+UPDATE_REPO = 'WuJaw/LogAnalyzer'
+UPDATE_API = 'https://api.github.com/repos/%s/releases/latest' % UPDATE_REPO
+
+T55 = '55 20 03 57'
+T53 = '53 01 16 51'
+# 已知标签默认配置：rate=每小时应收总数；55 额外分 kind0(900)/kind6(60)
+DEFAULT_RATES = {
+    T55: dict(label='55', rate=960, split=True),
+    T53: dict(label='53', rate=900),
+}
+SHORT_TAG = {'55': T55, '53': T53}
+TS = re.compile(r'^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})\.(\d{3})')
+# 老格式文件名前缀可以是数字基站号，也可以是串口名（COM19 等）；
+# 同一目录混放两类日志时都能识别，前缀原样作为基站名。
+FN = re.compile(r'^([A-Za-z0-9]+)_(\d{8})_(\d{2})\.log$')
+# 新格式（轮转日志）：时间戳独立成行、hex 用 '-' 分隔。
+# 文件名只有日期：2026-12-08.log / 2026-12-08.log.12（数字越大越旧）
+TS2_PREFIX = '【日志时间】：'
+TS2 = re.compile(r'【日志时间】：(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}),(\d{3})')
+FN2 = re.compile(r'^(\d{4})-(\d{2})-(\d{2})\.log(?:\.(\d+))?$')
+# 只取「原始报文」行；「AP设备A1包数据」是同一帧的重复记录，
+# 「推送数据包」是转发给定位引擎的变形帧，均不计入。
+RX2 = re.compile(r'原始报文:([0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2})+)')
+# TCP 黏包：同一行可能连着多帧，按 "3E xx A1" 帧头拆分（口径同参考脚本）
+FRAME_SPLIT = re.compile(r'(?=3E\s+[0-9A-Fa-f]{2}\s+A1\s)')
+
+if getattr(sys, 'frozen', False):
+    BASE = os.path.dirname(sys.executable)
+else:
+    BASE = os.path.dirname(os.path.abspath(__file__))
+
+
+def i8(v):
+    return v - 256 if v >= 128 else v
+
+
+def make_cfg(tag_text, rate_text=None):
+    """解析标签号输入，返回单标签配置 dict。
+    输入支持：55 20 03 57 / 55200357 / 55-20-03-57 / 简写 55、53。
+    已知标签自动带出默认应收速率；其它标签必须填 rate_text（每小时应收数）。
+    """
+    s = (tag_text or '').strip().upper().replace('-', ' ').replace(',', ' ').replace('，', ' ')
+    parts = s.split()
+    hexchars = '0123456789ABCDEF'
+    if len(parts) == 1:
+        h = parts[0]
+        if len(h) == 8 and all(c in hexchars for c in h):
+            parts = [h[0:2], h[2:4], h[4:6], h[6:8]]
+        elif h in SHORT_TAG:
+            parts = SHORT_TAG[h].split()
+    if len(parts) != 4 or any(len(p) != 2 or any(c not in hexchars for c in p) for p in parts):
+        raise ValueError('标签号格式不对。示例：55 20 03 57、55200357、55。')
+    tag = ' '.join(parts)
+    cfg = dict(DEFAULT_RATES.get(tag, {}))
+    cfg['tag'] = tag
+    cfg['label'] = cfg.get('label', parts[0])
+
+    if rate_text is not None and str(rate_text).strip():
+        try:
+            cfg['rate'] = int(str(rate_text).strip())
+        except ValueError:
+            raise ValueError('每小时应收包数必须是整数。')
+    if cfg.get('rate') is None:
+        raise ValueError('标签 %s 没有预设速率，请在「应收/小时」填入该标签每小时应收包数。' % tag)
+    if cfg['rate'] <= 0:
+        raise ValueError('每小时应收包数必须大于 0。')
+    if cfg.get('split'):
+        # 55：按 900:60 比例拆分；改了总速率也按比例重算
+        cfg['rate0'] = int(round(cfg['rate'] * 900.0 / 960.0))
+        cfg['rate6'] = cfg['rate'] - cfg['rate0']
+    return cfg
+
+
+def find_logs(root):
+    """返回 [(station, period, path)]；period=YYYYMMDD_HH。
+
+    递归扫描 root 及其所有子目录里的 .log，兼容两种格式：
+      - 老格式 PARTNO_YYYYMMDD_HH.log：station/period 从文件名取，同一
+        (基站,时段) 只取一份，避免平铺与子目录重复计数。
+      - 新格式 YYYY-MM-DD.log[.N] 轮转日志：station 在帧内、period 在时间
+        戳里，文件名无法判断，返回 (None, None, path)，由 parse_new_file 处理。
+    """
+    out = []
+    seen = set()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(filenames):
+            path = os.path.join(dirpath, name)
+            m = FN.match(name)
+            if m:
+                station, period = m.group(1), m.group(2) + '_' + m.group(3)
+                key = (station, period)
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append((station, period, path))
+            elif FN2.match(name):
+                out.append((None, None, path))
+    return sorted(out, key=lambda x: (x[1] or '', x[0] or '', x[2]))
+
+
+def _new_period(g):
+    """TS2 时间元组 → YYYYMMDD_HH。"""
+    return '%04d%02d%02d_%02d' % (g[0], g[1], g[2], g[3])
+
+
+def _period_range(period):
+    """period → (起, 止)。支持单小时字符串或 (起, 止) 元组，None 表示不限。"""
+    if not period:
+        return None, None
+    if isinstance(period, (tuple, list)):
+        a = period[0] if len(period) > 0 else None
+        b = period[1] if len(period) > 1 else None
+        return (a or None), (b or None)
+    return period, period
+
+
+def _in_period(per, start, end):
+    """时段 YYYYMMDD_HH 是否落在闭区间 [start, end]（字典序即时间序）。"""
+    return bool(per) and (not start or per >= start) and (not end or per <= end)
+
+
+_PERIOD_CACHE = {}
+
+
+def scan_periods(root):
+    """列出目录下所有可用小时。新格式文件名不含小时，需读时间戳行。
+    结果按 (目录, 新格式文件 mtime) 缓存，目录不变时不重复扫 1GB 日志。
+    """
+    pers, newfiles = set(), []
+    for st, per, path in find_logs(root):
+        if per:
+            pers.add(per)
+        else:
+            newfiles.append(path)
+    key = (root, tuple((p, os.path.getmtime(p)) for p in newfiles))
+    cached = _PERIOD_CACHE.get(key)
+    if cached is None:
+        cached = set()
+        for p in newfiles:
+            with open(p, encoding='utf-8', errors='replace') as f:
+                for line in f:
+                    if not line.startswith(TS2_PREFIX):
+                        continue
+                    mm = TS2.match(line)
+                    if mm:
+                        g = [int(x) for x in mm.groups()]
+                        cached.add(_new_period(g))
+        _PERIOD_CACHE[key] = cached
+    return sorted(pers | cached)
+
+
+# 串口日志：时间戳后是标签块，一行一个。两种编码都兼容：
+#   A) 明文：[2026/12/9 11:00:01.241] ble rcv: 55 20 03 57 51 00 00 00 00 C1
+#   B) ASCII hex：[2026/12/8 15:11:52.211] 62 6c 65 ...（解码后同 A）
+TS_COM = re.compile(r'^\[(\d{4})/(\d{1,2})/(\d{1,2}) (\d{1,2}):(\d{1,2}):(\d{1,2})\.(\d{3})\]')
+COM_PREFIX = 'ble rcv:'
+
+
+def parse_com_file(path, tag):
+    """串口日志：只取「ble rcv:」行里的目标标签块，兼容明文与 ASCII hex 两种编码。
+    块结构 = tag4 + seq + kind + 3 字节 + rssi（10 字节），与 A1 帧内 tag 块一致。
+    返回结构与 parse_file 相同。"""
+    rows = collections.defaultdict(list)
+    want = [int(x, 16) for x in tag.split()]
+    tmin = tmax = None
+    nline = nframe = nbad = 0
+    with open(path, encoding='utf-8', errors='replace') as f:
+        for line in f:
+            nline += 1
+            m = TS_COM.match(line)
+            if not m:
+                continue
+            g = [int(x) for x in m.groups()]
+            try:
+                t = dt.datetime(g[0], g[1], g[2], g[3], g[4], g[5], g[6] * 1000)
+            except ValueError:
+                nbad += 1
+                continue
+            tmin = t if tmin is None or t < tmin else tmin
+            tmax = t if tmax is None or t > tmax else tmax
+            body = line[m.end():].strip()
+            toks = body.split()
+            hx = None
+            if body.startswith(COM_PREFIX):
+                hx = body[len(COM_PREFIX):].split()   # 明文 ble rcv: ...
+            else:
+                # ASCII hex 编码整行：62 6c 65 ... 3a 20 55 20 ... → "ble rcv: 55 20 ..."
+                try:
+                    dec = bytes(int(x, 16) for x in toks
+                                if len(x) == 2).decode('ascii', 'replace')
+                except ValueError:
+                    dec = ''
+                if dec.startswith(COM_PREFIX):
+                    hx = dec[len(COM_PREFIX):].split()
+                else:
+                    # 裸 hex 行（COM5 等）：时间戳后直接就是标签块，无 ble rcv: 前缀
+                    hx = toks
+                    if len(hx) < 10 or any(len(x) != 2 for x in hx[:4]):
+                        continue       # 非 hex 的状态/数值行不计
+            if len(hx) < 10:
+                nbad += 1
+                continue
+            try:
+                if [int(x, 16) for x in hx[:4]] != want:
+                    continue
+                seq, kind, rssi = int(hx[4], 16), int(hx[5], 16), i8(int(hx[9], 16))
+            except ValueError:
+                nbad += 1
+                continue
+            nframe += 1
+            rows[tag].append((t, seq, kind, rssi))
+    return rows, dict(nline=nline, nframe=nframe, nbad=nbad, tmin=tmin, tmax=tmax)
+
+
+def parse_file(path, tag):
+    """返回 {tag: [(t, seq, kind, rssi), ...]}, meta；只统计传入的单个标签"""
+    rows = collections.defaultdict(list)
+    want = [int(x, 16) for x in tag.split()]
+    tmin = tmax = None
+    nline = nframe = nbad = 0
+    # 日志行有 1300 token 上限：帧会被截断、续帧落到下一 RX 行开头。
+    # carry 保存行尾未完成的帧（含帧头），等下一 RX 行拼接后一起解析。
+    carry, carry_t = '', None
+    with open(path, encoding='utf-8', errors='replace') as f:
+        for line in f:
+            nline += 1
+            mm = TS.match(line)
+            if not mm:
+                continue
+            g = [int(x) for x in mm.groups()]
+            t = dt.datetime(g[0], g[1], g[2], g[3], g[4], g[5], g[6] * 1000)
+            tmin = t if tmin is None or t < tmin else tmin
+            tmax = t if tmax is None or t > tmax else tmax
+            if ' RX ' not in line:
+                continue
+            body = line.split(' RX ', 1)[1].strip()
+            t_use = t
+            if carry:
+                body = carry + ' ' + body
+                t_use = carry_t or t
+                carry, carry_t = '', None
+            # TCP 黏包：同一行可能连着多帧，按帧头拆开逐帧处理；
+            # 行尾未完成帧（帧头合法但 token 不足）缓存到 carry，等下一行续帧。
+            parts = FRAME_SPLIT.split(body)
+            for pi, part in enumerate(parts):
+                if not part.strip():
+                    continue
+                tk = part.split()
+                # 未完成的截断帧：帧头 3E xx A1 合法，但声明长度 > 实际 token
+                if len(tk) >= 3 and tk[0] == '3E' and tk[2] == 'A1':
+                    try:
+                        need = int(tk[1], 16) + 2
+                    except ValueError:
+                        need = 0
+                    if need and len(tk) < need:
+                        if pi == len(parts) - 1:
+                            carry, carry_t = part.strip(), t_use
+                        else:
+                            nbad += 1
+                        continue
+                if len(tk) < 25 or tk[0] != '3E' or tk[2] != 'A1' or tk[-1] != '3F':
+                    nbad += 1
+                    continue
+                try:
+                    if len(tk) != int(tk[1], 16) + 2:
+                        nbad += 1
+                        continue
+                    n = int(tk[19], 16)
+                    if len(tk) - 25 != 10 * n:
+                        nbad += 1
+                        continue
+                except ValueError:
+                    nbad += 1
+                    continue
+                nframe += 1
+                pos = 20
+                for _ in range(n):
+                    # 先按首字节筛，绝大多数 tag 只做 1 次 int()；
+                    # 命中目标标签才解析完整块，避免逐块字符串拼装。
+                    if int(tk[pos], 16) == want[0] \
+                            and int(tk[pos + 1], 16) == want[1] \
+                            and int(tk[pos + 2], 16) == want[2] \
+                            and int(tk[pos + 3], 16) == want[3]:
+                        rows[tag].append((t_use, int(tk[pos + 4], 16), int(tk[pos + 5], 16),
+                                          i8(int(tk[pos + 9], 16))))
+                    pos += 10
+    meta = dict(nline=nline, nframe=nframe, nbad=nbad, tmin=tmin, tmax=tmax)
+    return rows, meta
+
+
+def parse_new_file(path, tag, period=None):
+    """新格式轮转日志：返回 (groups, meta)。
+
+    groups = {(station, YYYYMMDD_HH): dict(rows=[(t,seq,kind,rssi)],
+                                            tmin, tmax, nframe)}
+    只取「原始报文」行；AP设备A1包数据（同帧重复）和推送数据包（转发）
+    都不计。station 取帧内 A1 后的 4 字节（如 91-40-12-40 → 91401240）。
+    period 非空时只保留该小时/该范围的行。
+    """
+    want = [int(x, 16) for x in tag.split()]
+    start, end = _period_range(period)
+    groups = {}
+    t = None
+    curper = None
+    nline = nframe = nbad = 0
+    with open(path, encoding='utf-8', errors='replace') as f:
+        for line in f:
+            nline += 1
+            if line.startswith(TS2_PREFIX):
+                mm = TS2.match(line)
+                if not mm:
+                    continue
+                g = [int(x) for x in mm.groups()]
+                t = dt.datetime(g[0], g[1], g[2], g[3], g[4], g[5], g[6] * 1000)
+                curper = _new_period(g)
+                continue
+            if t is None or '原始报文:' not in line:
+                continue
+            if start and curper < start:
+                continue                    # 还没到起始时段，跳过
+            if end and curper > end:
+                break                       # 轮转日志按时间递增，越过结束时段本文件不再处理
+            mx = RX2.search(line)
+            if not mx:
+                continue
+            tk = mx.group(1).replace('-', ' ').split()
+            if len(tk) < 25 or tk[0] != '3E' or tk[2] != 'A1' or tk[-1] != '3F':
+                nbad += 1
+                continue
+            try:
+                if len(tk) != int(tk[1], 16) + 2:
+                    nbad += 1
+                    continue
+                n = int(tk[19], 16)
+                if len(tk) - 25 != 10 * n:
+                    nbad += 1
+                    continue
+            except ValueError:
+                nbad += 1
+                continue
+            nframe += 1
+            st = ''.join(tk[3:7])
+            key = (st, curper)
+            grp = groups.get(key)
+            if grp is None:
+                grp = dict(rows=[], tmin=t, tmax=t, nframe=0)
+                groups[key] = grp
+            if t < grp['tmin']:
+                grp['tmin'] = t
+            if t > grp['tmax']:
+                grp['tmax'] = t
+            grp['nframe'] += 1
+            pos = 20
+            for _ in range(n):
+                if int(tk[pos], 16) == want[0] \
+                        and int(tk[pos + 1], 16) == want[1] \
+                        and int(tk[pos + 2], 16) == want[2] \
+                        and int(tk[pos + 3], 16) == want[3]:
+                    grp['rows'].append((t, int(tk[pos + 4], 16), int(tk[pos + 5], 16),
+                                        i8(int(tk[pos + 9], 16))))
+                pos += 10
+    return groups, dict(nline=nline, nframe=nframe, nbad=nbad)
+
+
+def expand(rows):
+    """seq 流展开：返回 (positions dict a->(t,seq,kind,rssi), gaps)"""
+    rows = sorted(rows, key=lambda x: x[0])
+    out, gaps, a, prev, prev_t = {}, [], 0, None, None
+    for t, s, k, rssi in rows:
+        if prev is None:
+            a = 0
+        else:
+            d = (s - prev) % 256
+            if d == 0:
+                continue
+            if d <= 128:
+                a += d
+                if d >= 6:
+                    gaps.append(dict(t0=prev_t, t1=t, s0=prev, s1=s, miss=d - 1))
+            else:
+                a += 1
+        if a not in out:
+            out[a] = (t, s, k, rssi)
+        prev, prev_t = s, t
+    return out, gaps
+
+
+def keyed(rows):
+    """(圈号, seq) 绝对键 -> kind。照搬参考脚本 keyed()：seq 倒退>128 视为回绕
+    圈号+1；重复键保留首次 kind。用于多端按同一空口包并集。"""
+    out = {}
+    cyc = 0
+    prev = None
+    for t, s, k, rssi in sorted(rows, key=lambda x: x[0]):
+        if prev is not None and (prev - s) > 128:
+            cyc += 1
+        key = (cyc, s)
+        if key not in out:
+            out[key] = k
+        prev = s
+    return out
+
+
+def complement(per_keys, cfg):
+    """多端互补：各端 (圈号,seq) 并集，任一端收到即算收到。
+    - 55(split)：并集后按 kind 多数投票定 00/06，对比固定 rate0/rate6。
+    - 其它：并集键数对比固定 rate。
+    per_keys: [keyed_dict_of_station, ...]（同一时段各端的紧凑键集）"""
+    cnt = {}
+    for kd in per_keys:
+        for key, kk in kd.items():
+            cnt.setdefault(key, collections.Counter())[kk] += 1
+    if cfg.get('split'):
+        maj = [c.most_common(1)[0][0] for c in cnt.values()]
+        k0 = sum(1 for k in maj if k == 0)
+        k6 = sum(1 for k in maj if k == 6)
+        e0, e6 = cfg['rate0'], cfg['rate6']
+        return dict(exp0=e0, got0=k0, miss0=e0 - k0,
+                    rate0=(e0 - k0) / e0 if e0 else None,
+                    exp6=e6, got6=k6, miss6=e6 - k6,
+                    rate6=(e6 - k6) / e6 if e6 else None,
+                    exp=e0 + e6, got=k0 + k6,
+                    miss=(e0 + e6) - (k0 + k6),
+                    rate=((e0 + e6) - (k0 + k6)) / (e0 + e6) if (e0 + e6) else None,
+                    nkey=len(cnt))
+    e = cfg['rate']
+    got = len(cnt)
+    return dict(exp=e, got=got, miss=e - got, rate=(e - got) / e if e else None,
+                nkey=got)
+
+
+def stat(rows, cfg):
+    """按 cfg 的应收速率算应收。仅完整 60 分钟段会进来，应收一律按满 60 分钟计
+    （不按日志首尾秒数微调）。55 按 kind0/kind6 两路拆分。"""
+    tag = cfg['tag']
+    split = cfg.get('split', False)
+    pos, gaps = expand(rows)
+    m = 60.0   # 完整小时段固定按 60 分钟；不满 1 小时的段在 analyze 已剔除
+    kinds = collections.Counter(v[2] for v in pos.values())
+    # 只保留 RSSI 求和与计数，供上层汇总用；不再把逐包明细常驻内存
+    sigsum = nsig = sigsum0 = nsig0 = sigsum6 = nsig6 = 0
+    for v in pos.values():
+        r = v[3]
+        sigsum += r
+        nsig += 1
+        if split and v[2] == 0:
+            sigsum0 += r
+            nsig0 += 1
+        elif split and v[2] == 6:
+            sigsum6 += r
+            nsig6 += 1
+    sig = round(sigsum / nsig, 1) if nsig else None
+    if split:
+        exp0 = int(round(cfg['rate0'] * m / 60.0))
+        exp6 = int(round(cfg['rate6'] * m / 60.0))
+        k0, k6 = kinds.get(0, 0), kinds.get(6, 0)
+        exp = exp0 + exp6
+        got = k0 + k6
+        return dict(exp=exp, got=got, miss=exp - got,
+                    rate=(exp - got) / exp if exp else None, sig=sig,
+                    kinds=dict(sorted(kinds.items())), gaps=gaps,
+                    sigsum=sigsum, nsig=nsig,
+                    sigsum0=sigsum0, nsig0=nsig0,
+                    sigsum6=sigsum6, nsig6=nsig6,
+                    exp0=exp0, got0=k0, miss0=exp0 - k0,
+                    rate0=(exp0 - k0) / exp0 if exp0 else None,
+                    sig0=round(sigsum0 / nsig0, 1) if nsig0 else None,
+                    exp6=exp6, got6=k6, miss6=exp6 - k6,
+                    rate6=(exp6 - k6) / exp6 if exp6 else None,
+                    sig6=round(sigsum6 / nsig6, 1) if nsig6 else None)
+    else:
+        exp = int(round(cfg['rate'] * m / 60.0))
+        got = len(pos)
+        return dict(exp=exp, got=got, miss=exp - got,
+                    rate=(exp - got) / exp if exp else None, sig=sig,
+                    kinds=dict(sorted(kinds.items())), gaps=gaps,
+                    sigsum=sigsum, nsig=nsig)
+
+
+def pct(v):
+    return '-' if v is None else '%.2f%%' % (v * 100)
+
+
+def fmt_period(per):
+    """'20261207_14' -> '12-07 14:00~15:00'（跨小时 23->00 自动进位）"""
+    try:
+        d, h = per.split('_')
+        mm, dd = d[4:6], d[6:8]
+        hh = int(h)
+        return '%s-%s %02d:00~%02d:00' % (mm, dd, hh, (hh + 1) % 24)
+    except Exception:
+        return per
+
+
+def _fmt_hour(p):
+    """'20261208_20' -> '12-08 20:00'。"""
+    try:
+        d, h = p.split('_')
+        return '%s-%s %s:00' % (d[4:6], d[6:8], h)
+    except Exception:
+        return p
+
+
+def _range_text(res):
+    """用户选的起止时段的可读文本；未选时用实际纳入的时段。"""
+    start, end = _period_range(res.get('selected'))
+    pers = sorted(res.get('periods') or [])
+    if start or end:
+        return '%s ~ %s' % (_fmt_hour(start) if start else '最早',
+                            _fmt_hour(end) if end else '最新')
+    if not pers:
+        return '全部时段'
+    if len(pers) == 1:
+        return _fmt_hour(pers[0])
+    return '%s ~ %s' % (_fmt_hour(pers[0]), _fmt_hour(pers[-1]))
+
+
+def export_name(res, suffix):
+    """导出默认名：标签号_起止时段_后缀，起止以用户选择为准。"""
+    tag = re.sub(r'[^0-9A-Za-z]+', '', res['cfg']['label']) or res['cfg']['label']
+    def short(p):
+        try:
+            d, h = p.split('_')
+            return '%s-%s' % (d[4:6], h)
+        except Exception:
+            return p
+    start, end = _period_range(res.get('selected'))
+    pers = sorted(res['periods'])
+    if start or end:
+        span = ('%sto%s' % (short(start), short(end))
+                if start and end and start != end else short(start or end))
+    elif not pers:
+        span = 'all'
+    elif len(pers) == 1:
+        span = short(pers[0])
+    else:
+        span = '%sto%s' % (short(pers[0]), short(pers[-1]))
+    return '%s_%s_%s' % (tag, span, suffix)
+
+
+def analyze(root, cfg, period=None, progress=None):
+    """单标签分析：cfg 由 make_cfg() 生成。period 为单小时字符串或 (起, 止) 范围。
+    progress(done, total) 可选：每解析完一个文件回调一次（供 GUI 进度条用）。"""
+    tag = cfg['tag']
+    split = cfg.get('split', False)
+    start, end = _period_range(period)
+    files = find_logs(root)
+    if start or end:
+        # 新格式文件名不含小时，必须读文件内容才能判断，先全部保留
+        files = [f for f in files if f[1] is None or _in_period(f[1], start, end)]
+        if not files:
+            raise ValueError('目录下没有该时段范围的日志。')
+    if not files:
+        raise ValueError('目录下未找到可识别的 .log 日志：\n%s' % root)
+    # 统一按 (基站, 小时) 合并：老格式一文件一段；新格式一个文件跨多小时、
+    # 同一小时又跨多个轮转文件，必须拼起来再展开 seq。
+    groups = {}
+    total = len(files)
+    for idx, (st, per, path) in enumerate(files, 1):
+        if st is None:
+            parts, mt = parse_new_file(path, tag, period)
+            for key, g in parts.items():
+                cur = groups.get(key)
+                if cur is None:
+                    groups[key] = g
+                else:
+                    cur['rows'].extend(g['rows'])
+                    cur['tmin'] = min(cur['tmin'], g['tmin'])
+                    cur['tmax'] = max(cur['tmax'], g['tmax'])
+                    cur['nframe'] += g['nframe']
+        else:
+            # 文件名前缀是 COM 的走串口 hex 日志，数字前缀走 A1 帧日志
+            if st.upper().startswith('COM'):
+                rows, mt = parse_com_file(path, tag)
+            else:
+                rows, mt = parse_file(path, tag)
+            groups[(st, per)] = dict(rows=rows[tag], tmin=mt['tmin'],
+                                     tmax=mt['tmax'], nframe=mt['nframe'])
+        if progress:
+            progress(idx, total)
+    meta, S, AGG = {}, {}, {}
+    KEYS = {}       # (st, per) -> 紧凑 (圈号,seq)->kind 键集，供互补用
+    stations, periods = set(), set()
+    excluded = []   # 覆盖不足 1 小时的段（整段剔除）
+    for (st, per), g in groups.items():
+        rows_tag = g['rows']
+        cov = ((g['tmax'] - g['tmin']).total_seconds() / 60.0
+               if g['tmin'] and g['tmax'] else 0)
+        mt = dict(nframe=g['nframe'], cov=cov)
+        if cov < 59.0:      # 不满 1 小时（留 1 分钟边界余量）整段剔除
+            excluded.append((st, per, round(cov, 1)))
+            continue
+        meta[(st, per)] = mt
+        stations.add(st)
+        periods.add(per)
+        S[(st, per, tag)] = stat(rows_tag, cfg)
+        # 互补只需 (圈号,seq)->kind 紧凑键集；逐包明细用完即弃，内存与日志总量无关
+        KEYS[(st, per)] = keyed(rows_tag)
+        del rows_tag
+    del groups
+    stations, periods = sorted(stations), sorted(periods)
+    # 多端互补：每个完整小时，把该时段所有端的键集并起来算一次
+    COMP = {}
+    for per in periods:
+        per_keys = [KEYS[(st, per)] for st in stations if (st, per) in KEYS]
+        COMP[per] = complement(per_keys, cfg)
+    if not stations:
+        raise ValueError('没有覆盖满 1 小时的日志段，无法分析。\n'
+                         + '\n'.join('%s %s 仅 %.1f 分钟' % x for x in excluded[:10]))
+    for st in stations:
+        e = g = 0
+        kinds = collections.Counter()
+        sigsum = nsig = 0
+        e0 = g0 = e6 = g6 = 0
+        for per in periods:
+            s = S.get((st, per, tag))
+            if not s or not s['exp']:
+                continue
+            e += s['exp']
+            g += s['got']
+            kinds.update(s['kinds'])
+            sigsum += s['sigsum']
+            nsig += s['nsig']
+            if split:
+                e0 += s['exp0']; g0 += s['got0']
+                e6 += s['exp6']; g6 += s['got6']
+        agg = dict(exp=e, got=g, miss=e - g,
+                   rate=(e - g) / e if e else None,
+                   kinds=dict(sorted(kinds.items())),
+                   sig=round(sigsum / nsig, 1) if nsig else None)
+        if split:
+            agg.update(exp0=e0, got0=g0, miss0=e0 - g0,
+                       rate0=(e0 - g0) / e0 if e0 else None,
+                       exp6=e6, got6=g6, miss6=e6 - g6,
+                       rate6=(e6 - g6) / e6 if e6 else None)
+        AGG[(st, tag)] = agg
+    per_rate = {}
+    for per in periods:
+        e = g = 0
+        for st in stations:
+            s = S.get((st, per, tag))
+            if s:
+                e += s['exp']
+                g += s['got']
+        per_rate[per] = (e - g) / e if e else None
+    return dict(root=root, files=files, stations=stations, periods=periods,
+                cfg=cfg, meta=meta, S=S, AGG=AGG, per_rate=per_rate,
+                COMP=COMP, KEYS=KEYS, excluded=excluded, selected=period)
+
+
+def subset_res(res, stations):
+    """按勾选基站生成导出用结果副本；互补与逐小时合计按勾选端重算。"""
+    keep = set(stations)
+    if not keep:
+        raise ValueError('请至少勾选一个基站。')
+    out = dict(res)
+    out['stations'] = [s for s in res['stations'] if s in keep]
+    out['S'] = {k: v for k, v in res['S'].items() if k[0] in keep}
+    out['AGG'] = {k: v for k, v in res['AGG'].items() if k[0] in keep}
+    out['meta'] = {k: v for k, v in res['meta'].items() if k[0] in keep}
+    out['excluded'] = [x for x in res['excluded'] if x[0] in keep]
+    cfg, tag = res['cfg'], res['cfg']['tag']
+    COMP, per_rate = {}, {}
+    for per in res['periods']:
+        keys = [res['KEYS'][(st, per)] for st in out['stations']
+                if (st, per) in res['KEYS']]
+        COMP[per] = complement(keys, cfg) if keys else None
+        e = g = 0
+        for st in out['stations']:
+            s = out['S'].get((st, per, tag))
+            if s:
+                e += s['exp']
+                g += s['got']
+        per_rate[per] = (e - g) / e if e else None
+    out['COMP'] = COMP
+    out['per_rate'] = per_rate
+    return out
+
+
+def diagnose(res):
+    """返回诊断文本（动态）"""
+    cfg = res['cfg']
+    tag = cfg['tag']
+    label = cfg['label']
+    lines = []
+    if res.get('excluded'):
+        lines.append('【剔除段】以下日志段覆盖不足 1 小时，按规则整段不参与分析：')
+        for st, per, cov in res['excluded'][:10]:
+            lines.append('  %s %s : %.1f 分钟' % (st, per, cov))
+        lines.append('')
+    abn = [(p, r) for p, r in sorted(res['per_rate'].items()) if (r or 0) > 0.30]
+    if abn:
+        lines.append('【异常时段】以下完整小时丢包率 >30%，需排查：')
+        for p, r in abn:
+            lines.append('  %s : %s' % (p, pct(r)))
+        lines.append('')
+    # RSSI 最低的两个站（当前标签）
+    ranked = sorted(((st, res['AGG'][(st, tag)]['sig']) for st in res['stations']
+                     if res['AGG'][(st, tag)]['sig'] is not None), key=lambda x: x[1])
+    if ranked:
+        lines.append('【弱信号站】%s 标签平均 RSSI 最低的站：' % label)
+        for st, sig in ranked[:2]:
+            r = res['AGG'][(st, tag)]['rate']
+            lines.append('  %s : %s dBm，丢包率 %s' % (st, sig, pct(r)))
+        lines.append('  信号裕量不足会导致空口漏包，建议调整天线位置/增益，目标 RSSI ≥ -60 dBm。')
+        lines.append('')
+    # 多端互补结论：互补丢包率 vs 各单端，判断标签是否真丢
+    if res.get('COMP'):
+        lines.append('【多端互补】各端按 (圈号,seq) 并集，同一空口包任一端收到即算收到：')
+        for per in sorted(res['COMP']):
+            c = res['COMP'][per]
+            worst = max((res['S'][(st, per, tag)]['rate'] or 0) for st in res['stations']
+                        if (st, per, tag) in res['S'])
+            gain = (worst - (c['rate'] or 0)) * 100
+            lines.append('  %s : 互补丢包 %s（实收 %d/%d），最差单端 %s，互补挽回 %.1f 个百分点'
+                         % (per, pct(c['rate']), c['got'], c['exp'], pct(worst), gain))
+        lines.append('  互补丢包率远低于单端 → 单端缺口主要是分集接收差异，非标签真丢；')
+        lines.append('  以互补列判断标签是否真丢。若互补仍高，才需排查空口/标签。')
+        lines.append('')
+    if cfg.get('split'):
+        lines.append('【口径】应收按固定速率 × 60 分钟：%s = %d/小时（kind0 %d + kind6 %d）；' % (
+            tag, cfg['rate'], cfg['rate0'], cfg['rate6']))
+    else:
+        lines.append('【口径】应收按固定速率 × 60 分钟：%s = %d/小时；' % (tag, cfg['rate']))
+    lines.append('不满 1 小时的段整段剔除。实收为 seq 展开去重后的包数。互补按 (圈号,seq) 并集。')
+    lines.append('修复建议：弱信号站调天线、排查空口干扰，修复后重跑复测。')
+    return '\n'.join(lines)
+
+
+def build_html(res):
+    """导出：表一版式——时段行 × 每端 00/06 两列 + 深色互补末列。
+    只输出这一张表，其余章节不导出。端数 = 实际识别到的基站数（动态）。"""
+    cfg = res['cfg']
+    tag = cfg['tag']
+    label = cfg['label']
+    split = bool(cfg.get('split'))
+    stations = res['stations']
+    periods = res['periods']
+    n = len(stations)
+    # 每端配色：首端橙，其余循环区分；互补列深色
+    COLORS = [('#FFF7ED', '#EA580C'), ('#FAF5FF', '#9333EA'),
+              ('#EFF6FF', '#2563EB'), ('#F0FDF4', '#16A34A'),
+              ('#ECFEFF', '#0891B2'), ('#FDF2F8', '#DB2777'),
+              ('#FFFBEB', '#B45309'), ('#F5F3FF', '#6D28D9')]
+    L = []
+    A = L.append
+    A('<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">')
+    A('<title>%s · %s 标签 00/06 空口序号缺口</title>' % (
+        html.escape(os.path.basename(res['root'])), html.escape(label)))
+    A('<style>')
+    A('body{font-family:"Microsoft YaHei",Arial,sans-serif;font-size:13px;color:#2c3e50;margin:20px;background:#f4f6f9}')
+    A('.wrap{max-width:1500px;margin:0 auto;background:#fff;border-radius:8px;padding:20px 26px}')
+    A('h1{font-size:19px;margin:0 0 6px;color:#22303f}')
+    A('h2.tb{font-size:15px;margin:22px 0 8px;color:#22303f;border-left:4px solid #455a64;padding-left:9px}')
+    A('.sub{font-size:12px;color:#5a6b7b;line-height:1.9;margin-bottom:14px}')
+    A('table{border-collapse:collapse;font-size:12px;background:#fff;width:100%}')
+    A('th,td{border:1px solid #d8e0e8;padding:6px 8px;text-align:center;white-space:nowrap}')
+    A('th.hdr{background:#eef3f8;font-weight:600;color:#34495e}')
+    A('.hour{font-weight:600;background:#fafcfd;color:#22303f}')
+    A('.num{font-variant-numeric:tabular-nums}')
+    A('.hot{color:#c00;font-weight:700;font-variant-numeric:tabular-nums}')
+    A('.legend{color:#c00;font-weight:700}')
+    A('.lc{display:inline-block;line-height:1.5;font-size:11px}')
+    A('.lc span{display:block}.lc .p{color:#34495e;font-variant-numeric:tabular-nums;font-weight:600}')
+    A('.lc .p.hot{color:#c00;font-weight:700}.lc .s{color:#5a6b7b;font-size:10px}.lc b{font-variant-numeric:tabular-nums}')
+    A('.note{font-size:12px;color:#5a6b7b;line-height:1.9;background:#f7fafc;border:1px solid #dde6ef;padding:10px 14px;border-radius:5px;margin-top:16px}')
+    A('.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;vertical-align:middle}')
+    A('th .cat{display:block;font-weight:400;font-size:10px;opacity:.9;margin-top:2px}')
+    A('.sep{border-left:2px solid #cbd5e0!important}')
+    A('.comp{background:#263238!important;color:#fff!important}.comp-hd{background:#37474f!important;color:#fff!important}')
+    A('.comp .p{color:#fff!important}.comp .s{color:#cfd8dc!important}')
+    A('</style></head><body><div class="wrap">')
+    A('<h1>%s · %s 标签丢包分析</h1>' % (
+        html.escape(os.path.basename(res['root'])), html.escape(label)))
+    if split:
+        head = '一、%s 标签分 00/06 空口序号缺口（%d 端 + 互补）' % (label, n)
+    else:
+        head = '一、%s 标签空口序号缺口（%d 端 + 互补）' % (label, n)
+    A('<div class="sub">分析范围 <b>%s</b>｜快照 <b>%s</b>｜数据源 <b>%s</b>'
+      '（%d 个日志，纳入 %d 端，剔除不满1小时段 %d 个）。'
+      '标签 %s = <b>%s</b>。应收 <b>%s/h</b>。<b class="legend">&gt;5%%</b> 标红。</div>' % (
+          html.escape(_range_text(res)),
+          dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+          html.escape(res['root']), len(res['files']), n, len(res['excluded']),
+          html.escape(label), tag,
+          ('%d（kind0 %d + kind6 %d）' % (cfg['rate'], cfg['rate0'], cfg['rate6'])
+           if split else str(cfg['rate']))))
+    A('<h2 class="tb">%s</h2>' % head)
+    span = 2 if split else 1
+    A('<table><thead><tr><th class="hdr" rowspan="2">时段</th>')
+    for i, st in enumerate(stations):
+        bg, fg = COLORS[i % len(COLORS)]
+        sep = '' if i == 0 else ' sep'
+        A('<th colspan="%d" class="%s" style="background:%s;color:%s"><span class="dot" style="background:%s"></span>%s</th>' % (
+            span, sep, bg, fg, fg, html.escape(st)))
+    A('<th colspan="%d" class="comp-hd sep">%d 端互补</th></tr><tr>' % (span, n))
+    for i, st in enumerate(stations):
+        bg, fg = COLORS[i % len(COLORS)]
+        sep = '' if i == 0 else ' sep'
+        v = ('00类 丢包%%<span class="cat">应收 %d</span>' % cfg['rate0']) if split else (
+            '丢包%%<span class="cat">应收 %d</span>' % cfg['rate'])
+        A('<th class="%s" style="background:%s;color:%s;font-weight:500">%s</th>' % (sep, bg, fg, v))
+        if split:
+            A('<th class="%s" style="background:%s;color:%s;font-weight:500">06类 丢包%%<span class="cat">应收 %d</span></th>' % (
+                sep, bg, fg, cfg['rate6']))
+    if split:
+        A('<th class="comp-hd" style="font-weight:500">00类</th><th class="comp-hd" style="font-weight:500">06类</th>')
+    else:
+        A('<th class="comp-hd" style="font-weight:500">丢包%</th>')
+    A('</tr></thead><tbody>')
+
+    def cell(rate, miss, bg, fg, sep, comp=False):
+        hot = (rate or 0) > 0.05
+        if comp:
+            cls = 'num comp%s' % sep
+            pc = 'p hot' if hot else 'p'
+        else:
+            cls = 'num%s' % sep
+            pc = 'p hot' if hot else 'p'
+        return ('<td class="%s" style="background:%s;color:%s"><span class="lc">'
+                '<span class="%s">%s</span><span class="s">少收 <b>%d</b></span></span></td>' % (
+                    cls, bg, fg, pc, pct(rate), miss))
+
+    for per in periods:
+        mt = res['meta'].get((stations[0], per))
+        cov = mt.get('cov', 60) if mt else 60
+        A('<tr><td class="hour">%s（覆盖%d分）</td>' % (fmt_period(per), int(round(cov))))
+        for i, st in enumerate(stations):
+            bg, fg = COLORS[i % len(COLORS)]
+            sep = '' if i == 0 else ' sep'
+            s = res['S'].get((st, per, tag))
+            if not s or not s['exp']:
+                A('<td class="na%s">-</td>' % sep)
+                if split:
+                    A('<td class="na">-</td>')
+                continue
+            if split:
+                A(cell(s['rate0'], s['miss0'], bg, fg, sep))
+                A(cell(s['rate6'], s['miss6'], bg, fg, ''))
+            else:
+                A(cell(s['rate'], s['miss'], bg, fg, sep))
+        c = res['COMP'].get(per)
+        if c is None:
+            A('<td colspan="%d" class="na comp sep">-</td>' % span)
+        elif split:
+            A(cell(c['rate0'], c['miss0'], '#263238', '#fff', ' sep', True))
+            A(cell(c['rate6'], c['miss6'], '#263238', '#fff', ' sep', True))
+        else:
+            A(cell(c['rate'], c['miss'], '#263238', '#fff', ' sep', True))
+        A('</tr>')
+    A('</tbody></table>')
+    if split:
+        A('<div class="note">· 空口序号缺口：%s 的 00/06 共享序号流，理论应收 %d/%d 包/小时；'
+          '少收 = 应收 − 实收，此缺口为<b>标签→基站段</b>，<b>不是网络传输丢包</b>。<br>'
+          '· <b>%d 端互补</b>（深色末列）：目录内 %d 个网络基站按 (圈号,序号) 并集，'
+          '同一空口包任一端收到即算收到；00/06 按 kind 多数投票归类。<br>'
+          '· 单端缺口含分集接收差异，<b>以互补列判断标签是否真丢</b>。'
+          '不满 1 小时的段整段剔除。</div>' % (
+              label, cfg['rate0'], cfg['rate6'], n, n))
+    else:
+        A('<div class="note">· 空口序号缺口：应收 %d 包/小时；少收 = 应收 − 实收，'
+          '此缺口为<b>标签→基站段</b>，<b>不是网络传输丢包</b>。<br>'
+          '· <b>%d 端互补</b>（深色末列）：目录内 %d 个网络基站按 (圈号,序号) 并集，'
+          '同一空口包任一端收到即算收到。<br>'
+          '· 单端缺口含分集接收差异，<b>以互补列判断标签是否真丢</b>。'
+          '不满 1 小时的段整段剔除。</div>' % (cfg['rate'], n, n))
+    A('</div></body></html>')
+    return '\n'.join(L)
+
+
+
+def write_csv(res, path):
+    cfg = res['cfg']
+    tag = cfg['tag']
+    label = cfg['label']
+    split = cfg.get('split', False)
+    with open(path, 'w', encoding='utf-8-sig', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['类型', '标签', '基站', '时段', '应收', '实收', '缺失', '丢包率', 'RSSI',
+                    'k0应收', 'k0实收', 'k0丢包', 'k6应收', 'k6实收', 'k6丢包'])
+        for st in res['stations']:
+            a = res['AGG'][(st, tag)]
+            ext = ([a['exp0'], a['got0'], pct(a['rate0']),
+                    a['exp6'], a['got6'], pct(a['rate6'])] if split else [''] * 6)
+            w.writerow(['汇总', label, st, '-', a['exp'], a['got'], a['miss'],
+                        pct(a['rate']), a['sig'] if a['sig'] is not None else ''] + ext)
+        for st in res['stations']:
+            for per in res['periods']:
+                s = res['S'].get((st, per, tag))
+                if not s or not s['exp']:
+                    continue
+                ext = ([s['exp0'], s['got0'], pct(s['rate0']),
+                        s['exp6'], s['got6'], pct(s['rate6'])] if split else [''] * 6)
+                w.writerow(['逐小时', label, st, per, s['exp'], s['got'], s['miss'],
+                            pct(s['rate']), s['sig'] if s['sig'] is not None else ''] + ext)
+        # 多端互补行（每完整小时一行）
+        for per in res['periods']:
+            c = res['COMP'].get(per)
+            if not c:
+                continue
+            ext = ([c['exp0'], c['got0'], pct(c['rate0']),
+                    c['exp6'], c['got6'], pct(c['rate6'])] if split else [''] * 6)
+            w.writerow(['多端互补', label, '%d端并集' % len(res['stations']), per,
+                        c['exp'], c['got'], c['miss'], pct(c['rate']), ''] + ext)
+
+
+def _workarea_size(fallback):
+    """Windows 工作区尺寸（不含任务栏）；非 Windows / 取值失败回退到传入的屏幕尺寸。"""
+    try:
+        import ctypes
+
+        class RECT(ctypes.Structure):
+            _fields_ = [('left', ctypes.c_long), ('top', ctypes.c_long),
+                        ('right', ctypes.c_long), ('bottom', ctypes.c_long)]
+
+        rc = RECT()
+        spi = ctypes.windll.user32.SystemParametersInfoW
+        spi.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+        spi.restype = ctypes.c_bool
+        if spi(0x0030, 0, ctypes.byref(rc), 0):  # SPI_GETWORKAREA
+            return rc.right - rc.left, rc.bottom - rc.top
+    except Exception:
+        pass
+    return fallback
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title('LogAnalyzer V%s — 基站单标签丢包分析' % VERSION)
+        # 固定窗口长宽（按用户截图 875x302 含标题栏 → 客户区约 875x264），居中不可拉伸
+        sw, sh = _workarea_size((self.winfo_screenwidth(), self.winfo_screenheight()))
+        self._win_w, self._win_h = 740, 264
+        self.resizable(False, False)
+        self.res = None
+        self.results = {}           # 自动识别出的标签 -> 分析结果
+        self.cur_cfg = make_cfg(T55)
+        self._busy = False          # 分析线程是否在运行
+        self._scanning = False      # 小时扫描线程是否在运行
+        self._q = queue.Queue()     # 后台线程 → 主线程消息
+        self._scan_after = None     # 目录输入防抖 timer
+        self._det = False           # 进度条是否已切到 determinate
+
+        # 三行输入区：标签列统一宽度、输入框左边缘对齐；分析按钮靠右
+        self.frm = ttk.Frame(self)
+        self.frm.pack(fill='x', padx=10, pady=(8, 4))
+        ttk.Label(self.frm, text='日志目录:', width=10, anchor='e').pack(side='left')
+        self.dir_var = tk.StringVar(value=os.path.join(BASE, 'logs'))
+        ttk.Entry(self.frm, textvariable=self.dir_var, width=58).pack(side='left', padx=6)
+        ttk.Button(self.frm, text='浏览…', command=self.on_browse).pack(side='left')
+        self.dir_var.trace('w', self.on_dir_change)
+
+        # 起止时段紧跟日志目录：选完目录立刻看到/修改范围
+        self.frm3 = ttk.Frame(self)
+        self.frm3.pack(fill='x', padx=10, pady=4)
+        ttk.Label(self.frm3, text='分析时段:', width=10, anchor='e').pack(side='left')
+        ttk.Label(self.frm3, text='起始:').pack(side='left')
+        self.start_var = tk.StringVar(value='全部')
+        self.start_cb = ttk.Combobox(self.frm3, textvariable=self.start_var,
+                                     state='readonly', width=18, values=('全部',))
+        self.start_cb.pack(side='left', padx=(4, 8))
+        ttk.Label(self.frm3, text='结束:').pack(side='left')
+        self.end_var = tk.StringVar(value='全部')
+        self.end_cb = ttk.Combobox(self.frm3, textvariable=self.end_var,
+                                   state='readonly', width=18, values=('全部',))
+        self.end_cb.pack(side='left', padx=(4, 8))
+        self.range_var = tk.StringVar(value='「全部」=不限，闭区间')
+        ttk.Label(self.frm3, textvariable=self.range_var,
+                  foreground='#5a6b7b').pack(side='left')
+        self.after(60, self.refresh_periods)
+
+        self.frm2 = ttk.Frame(self)
+        self.frm2.pack(fill='x', padx=10, pady=(0, 8))
+        ttk.Label(self.frm2, text='标签:', width=10, anchor='e').pack(side='left')
+        ttk.Label(self.frm2, text='自动识别 55 / 53 两个标签',
+                  foreground='#5a6b7b').pack(side='left')
+        self.btn_analyze = ttk.Button(self.frm2, text='开始分析', command=self.on_analyze)
+        self.btn_analyze.pack(side='right')
+
+        self.status = tk.StringVar(value='就绪。填标签号后点「开始分析」，再导出报表查看结果。')
+        ttk.Label(self, textvariable=self.status, foreground='#34495e').pack(fill='x', padx=10, pady=(0, 4))
+        self.pb = ttk.Progressbar(self, orient='horizontal', mode='determinate', maximum=100)
+        self.pb.pack(fill='x', padx=10, pady=(0, 6))
+
+        # 分析完成后列出基站与标签供勾选；只影响导出范围，不改变分析口径
+        export_bar = ttk.Frame(self)
+        export_bar.pack(fill='x', padx=10, pady=(4, 2))
+        export_bar.columnconfigure(0, weight=1, uniform='exp')
+        export_bar.columnconfigure(1, weight=1, uniform='exp')
+        self.st_frame = ttk.LabelFrame(export_bar, text='导出基站（勾选）')
+        self.st_frame.grid(row=0, column=0, sticky='nsew', padx=(0, 4))
+        self.tag_frame = ttk.LabelFrame(export_bar, text='导出标签（勾选）')
+        self.tag_frame.grid(row=0, column=1, sticky='nsew', padx=(4, 0))
+        self.st_vars = {}
+        self.tag_vars = {}
+        self._show_exports([], [])
+
+        # 撑开中间留白，把按钮栏压到窗口底部（与截图布局一致）
+        ttk.Frame(self).pack(fill='both', expand=True)
+
+        bar = ttk.Frame(self)
+        bar.pack(fill='x', padx=10, pady=(6, 8))
+        self.bar = bar
+        self.btn_html = ttk.Button(bar, text='导出 HTML 报表', command=self.on_html)
+        self.btn_html.pack(side='left')
+        self.btn_csv = ttk.Button(bar, text='导出 CSV', command=self.on_csv)
+        self.btn_csv.pack(side='left', padx=8)
+        self.btn_exit = ttk.Button(bar, text='退出', command=self.destroy)
+        self.btn_exit.pack(side='right')
+        self.btn_update = ttk.Button(bar, text='检查更新', command=self.on_update)
+        self.btn_update.pack(side='right', padx=(0, 8))
+
+        # 固定尺寸，窗口在工作区居中
+        self.update_idletasks()
+        x = max(0, (sw - self._win_w) // 2)
+        y = max(0, (sh - self._win_h) // 2)
+        self.geometry('{}x{}+{}+{}'.format(self._win_w, self._win_h, x, y))
+        # 窗口映射后把「退出」按钮右边缘对齐到「开始分析」按钮右边缘
+        self.after(80, self._align_exit)
+
+    def _align_exit(self):
+        try:
+            ar = self.btn_analyze.winfo_x() + self.btn_analyze.winfo_width()
+            pad = max(0, self._win_w - 20 - ar)
+            self.btn_exit.pack_configure(padx=(0, pad))
+        except Exception:
+            pass
+
+    def _show_exports(self, stations, tags):
+        """分析完成后列出基站与标签复选框，两者默认都不选中。"""
+        for w in self.st_frame.winfo_children():
+            w.destroy()
+        for w in self.tag_frame.winfo_children():
+            w.destroy()
+        self.st_vars = {}
+        self.tag_vars = {}
+        if not stations and not tags:
+            ttk.Label(self.st_frame, text='分析完成后在此勾选基站。',
+                      foreground='#5a6b7b').pack(anchor='w', padx=6, pady=3)
+            ttk.Label(self.tag_frame, text='分析完成后在此勾选标签。',
+                      foreground='#5a6b7b').pack(anchor='w', padx=6, pady=3)
+            return
+        for i, st in enumerate(stations):
+            v = tk.BooleanVar(value=False)
+            self.st_vars[st] = v
+            ttk.Checkbutton(self.st_frame, text=st, variable=v).grid(
+                row=i // 4, column=i % 4, sticky='w', padx=4, pady=2)
+        if self.st_vars:
+            n = len(self.st_vars)
+            self.btn_all = ttk.Button(self.st_frame, text='全选', command=self._toggle_all)
+            self.btn_all.grid(row=(n - 1) // 4, column=(n - 1) % 4 + 1,
+                              sticky='w', padx=4, pady=2)
+        for i, tag in enumerate(tags):
+            v = tk.BooleanVar(value=False)
+            self.tag_vars[tag] = v
+            ttk.Checkbutton(self.tag_frame, text=tag, variable=v).grid(
+                row=i // 4, column=i % 4, sticky='w', padx=4, pady=2)
+        if self.tag_vars:
+            n = len(self.tag_vars)
+            self.btn_tag_all = ttk.Button(self.tag_frame, text='全选',
+                                          command=self._toggle_tag_all)
+            self.btn_tag_all.grid(row=(n - 1) // 4, column=(n - 1) % 4 + 1,
+                                  sticky='w', padx=4, pady=2)
+        self._fit_height()
+
+    def _toggle_all(self):
+        on = all(v.get() for v in self.st_vars.values())
+        for v in self.st_vars.values():
+            v.set(not on)
+        self.btn_all.configure(text='全选' if on else '全不选')
+
+    def _toggle_tag_all(self):
+        on = all(v.get() for v in self.tag_vars.values())
+        for v in self.tag_vars.values():
+            v.set(not on)
+        self.btn_tag_all.configure(text='全选' if on else '全不选')
+
+    def _selected_stations(self):
+        return [st for st, v in self.st_vars.items() if v.get()]
+
+    def _selected_tags(self):
+        return [t for t, v in self.tag_vars.items() if v.get()]
+
+    def _fit_height(self):
+        """基站多时适度增高窗口，宽度保持固定。"""
+        self.update_idletasks()
+        need = self.winfo_reqheight()
+        if need <= self._win_h:
+            return
+        sw, sh = _workarea_size((self.winfo_screenwidth(), self.winfo_screenheight()))
+        self._win_h = min(need + 12, sh - 60)
+        x = max(0, (sw - self._win_w) // 2)
+        y = max(0, (sh - self._win_h) // 2)
+        self.geometry('{}x{}+{}+{}'.format(self._win_w, self._win_h, x, y))
+
+    def on_dir_change(self, *args):
+        """目录输入框变化：防抖 250ms 后异步扫描，避免逐字符输入时卡死。"""
+        if self._scan_after is not None:
+            try:
+                self.after_cancel(self._scan_after)
+            except Exception:
+                pass
+        self._scan_after = self.after(250, self.refresh_periods)
+
+    def refresh_periods(self):
+        """后台扫描当前日志目录的可用小时，完成后在主线程刷新下拉框。"""
+        self._scan_after = None
+        root = self.dir_var.get().strip()
+        if not os.path.isdir(root):
+            self.start_cb['values'] = ('全部',)
+            self.end_cb['values'] = ('全部',)
+            self.start_var.set('全部')
+            self.end_var.set('全部')
+            self.range_var.set('未找到可识别的日志时段')
+            if not self._busy:
+                self.status.set('目录不存在或不是日志目录：%s' % root)
+            return
+        if self._scanning:
+            return
+        self._scanning = True
+        if not self._busy:
+            self.status.set('正在扫描日志目录…')
+        threading.Thread(target=self._scan_worker, args=(root,), daemon=True).start()
+        self.after(60, self._poll)
+
+    def _scan_worker(self, root):
+        try:
+            pers = scan_periods(root)
+        except Exception:
+            pers = []
+        self._q.put(('periods', root, pers))
+
+    def _apply_periods(self, root, pers):
+        self._scanning = False
+        # 扫描期间用户又改了目录：丢弃过期结果，重新扫
+        if root != self.dir_var.get().strip():
+            self.after(120, self.refresh_periods)
+            return
+        vals = ('全部',) + tuple(pers)
+        self.start_cb['values'] = vals
+        self.end_cb['values'] = vals
+        if pers:
+            # 选完目录立刻把日志实际覆盖的起止填好，并报出可能存在的小时数
+            self.start_var.set(pers[0])
+            self.end_var.set(pers[-1])
+            self.range_var.set('日志 %s ~ %s ｜ %d 个小时段' % (
+                _fmt_hour(pers[0]), _fmt_hour(pers[-1]), len(pers)))
+        else:
+            self.start_var.set('全部')
+            self.end_var.set('全部')
+            self.range_var.set('未找到可识别的日志时段')
+        if not self._busy:
+            if pers:
+                self.status.set('就绪：日志 %s ~ %s，共 %d 个小时段；起止已自动填好，点「开始分析」即可。' % (
+                    _fmt_hour(pers[0]), _fmt_hour(pers[-1]), len(pers)))
+            else:
+                self.status.set('该目录下没有可识别的日志时段。')
+
+    def on_browse(self):
+        d = filedialog.askdirectory(initialdir=self.dir_var.get() or BASE)
+        if d:
+            self.dir_var.set(d)
+            self.refresh_periods()
+
+    def on_analyze(self):
+        if self._busy:
+            return
+        root = self.dir_var.get().strip()
+        if not os.path.isdir(root):
+            messagebox.showerror('错误', '目录不存在：%s' % root)
+            return
+        s = self.start_var.get().strip()
+        e = self.end_var.get().strip()
+        if s == '全部':
+            s = None
+        if e == '全部':
+            e = None
+        if s and e and s > e:
+            messagebox.showerror('时段错误', '起始小时不能晚于结束小时。')
+            return
+        period = (s, e) if (s or e) else None
+
+        # 后台跑分析：主线程只轮询消息队列，窗口不会假死
+        self._busy = True
+        self.res = None
+        self.results = {}
+        self._show_exports([], [])
+        self._det = False
+        self.btn_analyze.configure(state='disabled')
+        self.btn_html.configure(state='disabled')
+        self.btn_csv.configure(state='disabled')
+        self._set_inputs('disabled')
+        self.status.set('正在扫描日志…')
+        self.pb.stop()
+        self.pb.configure(mode='indeterminate', maximum=100)
+        self.pb['value'] = 0
+        self.pb.start(12)
+        threading.Thread(target=self._analyze_worker,
+                         args=(root, period), daemon=True).start()
+        self.after(60, self._poll)
+
+    def _set_inputs(self, state):
+        """分析期间锁住输入控件，避免结果与界面上的参数不一致。"""
+        for fr in (self.frm, self.frm2, self.frm3):
+            for w in fr.winfo_children():
+                try:
+                    w.configure(state=state)
+                except Exception:
+                    pass
+        for cb in (self.start_cb, self.end_cb):
+            try:
+                cb.configure(state='readonly' if state == 'normal' else state)
+            except Exception:
+                pass
+
+    def _analyze_worker(self, root, period):
+        """自动识别 55 / 53：各自独立分析，某标签没有完整小时段就跳过。"""
+        tags = (T55, T53)
+        try:
+            nfiles = len(find_logs(root))
+        except Exception:
+            nfiles = 0
+        total = max(1, nfiles * len(tags))
+        results, errs = {}, []
+        for idx, tag in enumerate(tags):
+            def cb(done, _n, base=idx):
+                self._q.put(('progress', base * nfiles + done, total))
+            try:
+                res = analyze(root, make_cfg(tag), period, cb)
+                if res['stations']:
+                    results[tag] = res
+            except Exception as e:
+                errs.append('%s: %s' % (tag, e))
+        self._q.put(('done_multi', results, errs))
+
+    def _poll(self):
+        """主线程轮询：所有 UI 操作都在这里，后台线程绝不碰控件。"""
+        while True:
+            try:
+                msg = self._q.get_nowait()
+            except queue.Empty:
+                break
+            kind = msg[0]
+            if kind == 'periods':
+                self._apply_periods(msg[1], msg[2])
+            elif kind == 'progress':
+                if not self._det:
+                    self.pb.stop()
+                    self.pb.configure(mode='determinate', maximum=max(1, msg[2]))
+                    self._det = True
+                self.pb['value'] = msg[1]
+                self.status.set('正在解析 %d/%d 个日志…' % (msg[1], msg[2]))
+            elif kind == 'done':
+                self._on_done(msg[1], msg[2])
+                break
+            elif kind == 'done_multi':
+                self._on_done_multi(msg[1], msg[2])
+                break
+            elif kind == 'error':
+                self._on_error(msg[2])
+                break
+            elif kind == 'update_ck':
+                self._apply_update_ck(msg[1])
+            elif kind == 'update_prog':
+                done, total = msg[1], msg[2]
+                self.pb.configure(maximum=max(1, total or 100))
+                self.pb['value'] = done
+                self.status.set('正在下载 %s / %s MB…' % (
+                    round(done / 1048576.0, 1), round((total or done) / 1048576.0, 1)))
+            elif kind == 'update_dl_done':
+                self._apply_update_done(msg[1], msg[2])
+                break
+            elif kind == 'update_err':
+                self._apply_update_err(msg[1])
+                break
+        if self._busy or self._scanning or getattr(self, '_updating', False):
+            self.after(60, self._poll)
+
+    def _finish_ui(self):
+        self.pb.stop()
+        self.pb.configure(mode='determinate', maximum=100)
+        self._busy = False
+        self._det = False
+        self.btn_analyze.configure(state='normal')
+        self.btn_html.configure(state='normal')
+        self.btn_csv.configure(state='normal')
+        self._set_inputs('normal')
+
+    def _on_done(self, res, tag):
+        self._finish_ui()
+        self.pb['value'] = 100
+        self.res = res
+        self.results = {tag: res}
+        self._show_exports(res['stations'], [tag])
+        self.status.set('完成：标签 %s，%d 个日志，纳入 %d 基站 × %d 个完整小时；剔除不满1小时段 %d 个。勾选基站后导出报表。' % (
+            tag, len(res['files']), len(res['stations']), len(res['periods']), len(res['excluded'])))
+
+    def _on_done_multi(self, results, errs):
+        self._finish_ui()
+        self.pb['value'] = 100
+        self.results = results
+        self.res = next(iter(results.values()), None)
+        tags = list(results.keys())
+        stations = sorted(set(st for r in results.values() for st in r['stations']))
+        self._show_exports(stations, tags)
+        if not results:
+            messagebox.showerror('解析失败', '没有分析出可用结果。\n' + '\n'.join(errs[:5]))
+            self.status.set('解析失败：没有完整小时段的结果。')
+            return
+        nfiles = max((len(r['files']) for r in results.values()), default=0)
+        nper = max((len(r['periods']) for r in results.values()), default=0)
+        nex = max((len(r['excluded']) for r in results.values()), default=0)
+        self.status.set('完成：识别 %d 个标签，%d 个日志，%d 基站 × %d 个完整小时；剔除不满1小时段 %d 个。勾选基站与标签后导出。' % (
+            len(tags), nfiles, len(stations), nper, nex))
+        if errs:
+            self.status.set(self.status.get() + ' 跳过：' + '; '.join(errs[:2]))
+
+    def _on_error(self, err):
+        self.pb['value'] = 0
+        self._finish_ui()
+        self.status.set('解析失败')
+        messagebox.showerror('解析失败', err)
+
+    def _check(self):
+        if not self.res:
+            messagebox.showwarning('提示', '请先点「开始分析」。')
+            return False
+        return True
+
+    def _export_items(self):
+        """按勾选标签与基站生成 [(tag, res), ...]；两者至少各选一个。"""
+        if not self.results:
+            messagebox.showwarning('提示', '请先点「开始分析」。')
+            return None
+        sts = self._selected_stations()
+        tags = self._selected_tags()
+        if not sts:
+            messagebox.showwarning('提示', '请至少勾选一个基站。')
+            return None
+        if not tags:
+            messagebox.showwarning('提示', '请至少勾选一个标签。')
+            return None
+        items = []
+        for tag in tags:
+            res = self.results.get(tag)
+            if not res:
+                continue
+            sub = res if len(sts) == len(res['stations']) else subset_res(res, sts)
+            items.append((tag, sub))
+        return items or None
+
+    def on_html(self):
+        items = self._export_items()
+        if not items:
+            return
+        try:
+            written = []
+            if len(items) == 1:
+                res = items[0][1]
+                p = filedialog.asksaveasfilename(
+                    title='保存 HTML 报表', defaultextension='.html',
+                    initialfile=export_name(res, '标签丢包分析.html'),
+                    filetypes=[('HTML 文件', '*.html')], initialdir=self.res['root'])
+                if not p:
+                    return
+                with open(p, 'w', encoding='utf-8', newline='\n') as f:
+                    f.write(build_html(res))
+                written.append(p)
+            else:
+                d = filedialog.askdirectory(title='选择 HTML 保存目录',
+                                            initialdir=self.res['root'])
+                if not d:
+                    return
+                for tag, res in items:
+                    p = os.path.join(d, export_name(res, '标签丢包分析.html'))
+                    with open(p, 'w', encoding='utf-8', newline='\n') as f:
+                        f.write(build_html(res))
+                    written.append(p)
+            self.status.set('HTML 已导出 %d 份：%s' % (
+                len(written), '；'.join(os.path.basename(x) for x in written[:3])))
+        except Exception as e:
+            messagebox.showerror('导出失败', str(e))
+
+    def on_csv(self):
+        items = self._export_items()
+        if not items:
+            return
+        try:
+            written = []
+            if len(items) == 1:
+                res = items[0][1]
+                p = filedialog.asksaveasfilename(
+                    title='保存 CSV', defaultextension='.csv',
+                    initialfile=export_name(res, '标签丢包明细.csv'),
+                    filetypes=[('CSV 文件', '*.csv')], initialdir=self.res['root'])
+                if not p:
+                    return
+                write_csv(res, p)
+                written.append(p)
+            else:
+                d = filedialog.askdirectory(title='选择 CSV 保存目录',
+                                            initialdir=self.res['root'])
+                if not d:
+                    return
+                for tag, res in items:
+                    p = os.path.join(d, export_name(res, '标签丢包明细.csv'))
+                    write_csv(res, p)
+                    written.append(p)
+            self.status.set('CSV 已导出 %d 份：%s' % (
+                len(written), '；'.join(os.path.basename(x) for x in written[:3])))
+        except Exception as e:
+            messagebox.showerror('导出失败', str(e))
+
+    # ---- 自动更新 ----
+    def on_update(self):
+        if getattr(self, '_updating', False):
+            return
+        if self._busy:
+            messagebox.showwarning('提示', '分析正在进行，等分析完再更新。')
+            return
+        self._updating = True
+        self._dl_total = 0
+        self.btn_update.configure(state='disabled')
+        self.status.set('正在检查更新…（GitHub Releases，超时 15 秒）')
+        self.pb.stop()
+        self.pb.configure(mode='indeterminate', maximum=100)
+        self.pb['value'] = 0
+        self.pb.start(12)
+        threading.Thread(target=self._update_worker, daemon=True).start()
+        self.after(60, self._poll)
+
+    def _update_worker(self):
+        try:
+            info = check_update()
+            self._q.put(('update_ck', info))
+        except urllib.error.HTTPError as e:
+            self._q.put(('update_err',
+                         '检查失败：GitHub 返回 HTTP %s。若该仓库还没有 Release，先按发布步骤建一个。' % e.code))
+        except Exception as e:
+            self._q.put(('update_err', '检查更新失败：%s' % e))
+
+    def _dl_worker(self, url, path):
+        def cb(done, total):
+            self._q.put(('update_prog', done, total))
+        try:
+            n = download_update(url, path, cb)
+            self._q.put(('update_dl_done', path, n))
+        except Exception as e:
+            self._q.put(('update_err', '下载失败：%s' % e))
+
+    def _apply_update_ck(self, info):
+        if not info['newer']:
+            self.pb.stop()
+            self.pb.configure(mode='determinate', maximum=100)
+            self.pb['value'] = 0
+            self._updating = False
+            self.btn_update.configure(state='normal')
+            self.status.set('已是最新版本 v%s（远端 %s）。' % (VERSION, info['tag']))
+            return
+        mb = '发现新版本 %s（当前 v%s），是否下载并更新？\n\n附件：%s（%.1f MB）' % (
+            info['tag'], VERSION, info['name'], info['size'] / 1048576.0)
+        if info['notes']:
+            mb += '\n\n更新说明：\n%s' % info['notes']
+        if not messagebox.askyesno('检查更新', mb):
+            self.pb.stop()
+            self.pb.configure(mode='determinate', maximum=100)
+            self.pb['value'] = 0
+            self._updating = False
+            self.btn_update.configure(state='normal')
+            self.status.set('已取消更新。')
+            return
+        # 确认下载
+        self._det = False
+        self.pb.stop()
+        self.pb.configure(mode='determinate', maximum=100)
+        self.pb['value'] = 0
+        self.status.set('正在下载 %s…' % info['name'])
+        dest = os.path.join(os.path.dirname(os.path.abspath(sys.executable)),
+                            '%s.update.exe' % info['name'])
+        threading.Thread(target=self._dl_worker, args=(info['url'], dest), daemon=True).start()
+
+    def _apply_update_done(self, path, n):
+        self.pb.stop()
+        self.pb.configure(mode='determinate', maximum=100)
+        self.pb['value'] = 100
+        try:
+            apply_update(path)
+        except Exception as e:
+            self._updating = False
+            self.btn_update.configure(state='normal')
+            messagebox.showerror('更新失败', '%s\n\n新程序已下载到：\n%s\n可手动替换。' % (e, path))
+            self.status.set('下载完成但自动替换失败：%s' % e)
+            return
+        self.status.set('更新包已就绪，软件即将重启…')
+        self.after(500, self.destroy)
+
+    def _apply_update_err(self, msg):
+        self.pb.stop()
+        self.pb.configure(mode='determinate', maximum=100)
+        self.pb['value'] = 0
+        self._updating = False
+        self.btn_update.configure(state='normal')
+        self.status.set(msg)
+        messagebox.showerror('检查更新', msg)
+
+
+# ---------------- 自动更新（GitHub Releases） ----------------
+def _ver_key(s):
+    """把 'v1.2' / '1.2.0' / 'V01.03' 变成可比较的整数元组；
+    去掉末尾的 0，让 v1.1 与 v1.1.0 视为同版本。"""
+    nums = [int(x) for x in re.findall(r'\d+', str(s or ''))]
+    while len(nums) > 1 and nums[-1] == 0:
+        nums.pop()
+    return tuple(nums) if nums else (0,)
+
+
+def check_update(timeout=15):
+    """查询最新 Release。返回 dict(tag, url, size, notes, newer) 或抛异常。
+    newer=True 表示远端版本高于本地 VERSION。"""
+    req = urllib.request.Request(UPDATE_API, headers={
+        'User-Agent': 'LogAnalyzer/%s' % VERSION,
+        'Accept': 'application/vnd.github+json',
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read().decode('utf-8'))
+    assets = data.get('assets') or []
+    exes = [a for a in assets if str(a.get('name', '')).lower().endswith('.exe')]
+    if not exes:
+        raise ValueError('最新 Release 里没有 .exe 附件。')
+    # 优先名字含 LogAnalyzer 的，否则取第一个
+    exes.sort(key=lambda a: ('loganalyzer' not in str(a.get('name', '')).lower(),
+                              str(a.get('name', ''))))
+    a = exes[0]
+    tag = str(data.get('tag_name') or '')
+    return dict(tag=tag, name=a.get('name', ''), url=a['browser_download_url'],
+                size=int(a.get('size') or 0),
+                notes=str(data.get('body') or '')[:400],
+                newer=_ver_key(tag) > _ver_key(VERSION))
+
+
+def download_update(url, dest, progress=None, timeout=180):
+    """流式下载到 dest，progress(done, total) 可选。"""
+    req = urllib.request.Request(url, headers={'User-Agent': 'LogAnalyzer/%s' % VERSION})
+    tmp = dest + '.part'
+    with urllib.request.urlopen(req, timeout=timeout) as r, open(tmp, 'wb') as f:
+        total = int(r.headers.get('Content-Length') or 0)
+        done = 0
+        while True:
+            chunk = r.read(64 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+            done += len(chunk)
+            if progress:
+                progress(done, total)
+    os.replace(tmp, dest)
+    return done
+
+
+def _write_update_bat(exe_path, new_path, pid):
+    """生成自替换脚本：等本进程退出 → 覆盖 exe → 重启 → 删自己。返回 bat 路径。"""
+    bat = os.path.join(tempfile.gettempdir(), '_loganalyzer_update_%d.bat' % pid)
+    # 全部用绝对路径，bat 内容只用 ASCII，避免编码问题
+    lines = [
+        '@echo off',
+        'set "OLD=%s"' % exe_path,
+        'set "NEW=%s"' % new_path,
+        'set /a TRY=0',
+        ':wait',
+        'tasklist /FI "PID eq %d" 2^>nul | find /I "%d" >nul' % (pid, pid),
+        'if errorlevel 1 goto replace',
+        'set /a TRY+=1',
+        'if %TRY% GTR 60 goto giveup',
+        'ping -n 2 127.0.0.1 >nul',
+        'goto wait',
+        ':replace',
+        'move /Y "%NEW%" "%OLD%" >nul',
+        'if errorlevel 1 goto giveup',
+        'start "" "%OLD%"',
+        'del "%~f0"',
+        'exit /b 0',
+        ':giveup',
+        'echo Update failed. Please replace the exe manually.',
+        'pause',
+    ]
+    with open(bat, 'w', encoding='ascii', newline='\r\n') as f:
+        f.write('\r\n'.join(lines) + '\r\n')
+    return bat
+
+
+def apply_update(new_path):
+    """启动自替换脚本并关闭当前进程。源码模式（未打包）不支持，抛异常。"""
+    if not getattr(sys, 'frozen', False):
+        raise ValueError('源码运行模式不支持自动替换自身，请用打包后的 exe 更新。')
+    exe = os.path.abspath(sys.executable)
+    bat = _write_update_bat(exe, os.path.abspath(new_path), os.getpid())
+    subprocess.Popen(['cmd', '/c', bat],
+                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    return bat
+
+
+def main():
+    app = App()
+    app.mainloop()
+
+
+if __name__ == '__main__':
+    main()

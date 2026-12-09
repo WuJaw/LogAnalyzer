@@ -1757,16 +1757,29 @@ def download_update(url, dest, progress=None, timeout=60, expect_size=0, status=
     raise RuntimeError('所有下载源均失败，最后一次错误：%s' % last_err)
 
 
-def _write_update_bat(exe_path, new_path, pid):
-    """生成自替换脚本：等本进程退出 → 旧 exe 改名 .bak → 新 exe 就位 → 重启 → 删自己。
-    bak 固定名字、每次覆盖，只留一份备份。返回 bat 路径。"""
+def _write_update_bat(exe_path, new_path, pid, version=None):
+    """生成自替换脚本：等本进程退出 → 旧 exe 存入 history 文件夹 → 新 exe 就位 → 重启 → 删自己。
+    历史版本按版本号命名（history/LogAnalyzer.vX.Y.exe）、只增不覆盖（同名加 .1/.2…），
+    可直接双击运行；用 copy 而非 move 备份，就位失败时老 exe 仍在。返回 bat 路径。"""
+    ver = version or VERSION
     bat = os.path.join(tempfile.gettempdir(), '_loganalyzer_update_%d.bat' % pid)
+    exe_dir = os.path.dirname(exe_path).replace('\\', '/')
     # 全部用绝对路径，bat 内容只用 ASCII，避免编码问题
     lines = [
         '@echo off',
         'set "OLD=%s"' % exe_path,
         'set "NEW=%s"' % new_path,
-        'set "BAK=%s.bak"' % exe_path,
+        'set "HDIR=%s/history"' % exe_dir,
+        'set "BASE=%%HDIR%%/LogAnalyzer.v%s.exe"' % ver,
+        'if not exist "%HDIR%" mkdir "%HDIR%"',
+        'set "BAK=%BASE%"',
+        'if not exist "%BAK%" goto backup',
+        'set /a N=0',
+        ':next',
+        'set /a N+=1',
+        'set "BAK=%BASE%.%N%"',
+        'if exist "%BAK%" if %N% LSS 99 goto next',
+        ':backup',
         'set /a TRY=0',
         ':wait',
         'tasklist /FI "PID eq %d" 2^>nul | find /I "%d" >nul' % (pid, pid),
@@ -1776,7 +1789,8 @@ def _write_update_bat(exe_path, new_path, pid):
         'ping -n 2 127.0.0.1 >nul',
         'goto wait',
         ':replace',
-        'move /Y "%OLD%" "%BAK%" >nul',
+        'copy /Y "%OLD%" "%BAK%" >nul',
+        'if errorlevel 1 goto giveup',
         'move /Y "%NEW%" "%OLD%" >nul',
         'if errorlevel 1 goto giveup',
         'start "" "%OLD%"',
@@ -1796,7 +1810,7 @@ def apply_update(new_path):
     if not getattr(sys, 'frozen', False):
         raise ValueError('源码运行模式不支持自动替换自身，请用打包后的 exe 更新。')
     exe = os.path.abspath(sys.executable)
-    bat = _write_update_bat(exe, os.path.abspath(new_path), os.getpid())
+    bat = _write_update_bat(exe, os.path.abspath(new_path), os.getpid(), VERSION)
     subprocess.Popen(['cmd', '/c', bat],
                      creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     return bat

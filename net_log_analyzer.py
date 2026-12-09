@@ -36,7 +36,7 @@ LogAnalyzer — 基站日志单标签丢包分析（GUI）
     分集接收差异。
 """
 import os, re, sys, csv, glob, html, datetime as dt, collections
-import threading, queue, json, subprocess, tempfile
+import threading, queue, json, subprocess, tempfile, concurrent.futures
 import urllib.request, urllib.error
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -650,12 +650,63 @@ def analyze(root, cfg, period=None, progress=None):
         raise ValueError('目录下未找到可识别的 .log 日志：\n%s' % root)
     # 统一按 (基站, 小时) 合并：老格式一文件一段；新格式一个文件跨多小时、
     # 同一小时又跨多个轮转文件，必须拼起来再展开 seq。
-    groups = {}
+    # 文件解析并行：各文件无共享状态，线程池解析后按 idx 顺序在主线程合并。
     total = len(files)
-    for idx, (st, per, path) in enumerate(files, 1):
+
+    def _parse_one(idx, st, per, path):
+        """在 worker 线程里解析单个文件，返回 (idx, st, per, result)。"""
         if st is None:
+            # 新格式文件级快速跳过：只读首尾 64KB 拿时间戳，
+            # 首行晚于结束 / 末行早于起始 → 整篇不在范围内，不逐行读。
+            if start or end:
+                p_first = _edge_period(path, tail=False)
+                p_last = _edge_period(path, tail=True)
+                if p_first and p_last and (
+                        (end and p_first > end) or (start and p_last < start)):
+                    return (idx, st, per, None)   # None=跳过
             parts, mt = parse_new_file(path, tag, period)
-            for key, g in parts.items():
+            return (idx, st, per, ('new', parts, mt))
+        # 文件名前缀是 COM 的走串口 hex 日志，数字前缀走 A1 帧日志
+        if st.upper().startswith('COM'):
+            rows, mt = parse_com_file(path, tag)
+        else:
+            rows, mt = parse_file(path, tag)
+        return (idx, st, per, ('file', rows[tag], mt))
+
+    groups = {}
+    nworkers = max(1, min(8, (os.cpu_count() or 2), total))
+    p_lock = threading.Lock()
+    done = [0]
+
+    def _emit_progress():
+        if not progress:
+            return
+        with p_lock:
+            done[0] += 1
+            cur = done[0]
+        progress(cur, total)   # queue.put 线程安全；跳过也推进度避免卡条
+
+    if nworkers == 1:
+        results = [_parse_one(i, st, per, path)
+                   for i, (st, per, path) in enumerate(files, 1)]
+        for r in results:
+            _emit_progress()
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=nworkers) as ex:
+            futs = [ex.submit(_parse_one, i, st, per, path)
+                    for i, (st, per, path) in enumerate(files, 1)]
+            results = []
+            for fut in concurrent.futures.as_completed(futs):
+                results.append(fut.result())
+                _emit_progress()   # 每完成一个推进度（完成顺序即进度）
+        results.sort(key=lambda x: x[0])   # 按原顺序合并，保证结果确定
+
+    for idx, st, per, result in results:
+        if result is None:
+            continue
+        kind, payload, mt = result
+        if kind == 'new':
+            for key, g in payload.items():
                 cur = groups.get(key)
                 if cur is None:
                     groups[key] = g
@@ -665,15 +716,8 @@ def analyze(root, cfg, period=None, progress=None):
                     cur['tmax'] = max(cur['tmax'], g['tmax'])
                     cur['nframe'] += g['nframe']
         else:
-            # 文件名前缀是 COM 的走串口 hex 日志，数字前缀走 A1 帧日志
-            if st.upper().startswith('COM'):
-                rows, mt = parse_com_file(path, tag)
-            else:
-                rows, mt = parse_file(path, tag)
-            groups[(st, per)] = dict(rows=rows[tag], tmin=mt['tmin'],
+            groups[(st, per)] = dict(rows=payload, tmin=mt['tmin'],
                                      tmax=mt['tmax'], nframe=mt['nframe'])
-        if progress:
-            progress(idx, total)
     meta, S, AGG = {}, {}, {}
     KEYS = {}       # (st, per) -> 紧凑 (圈号,seq)->kind 键集，供互补用
     stations, periods = set(), set()

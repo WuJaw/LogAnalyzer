@@ -1,5 +1,4 @@
 @echo off
-chcp 65001 >nul
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
@@ -7,10 +6,10 @@ set "PY=C:\Users\wuergou\AppData\Local\Programs\Python\Python38"
 
 echo ============================================
 echo   LogAnalyzer - one-step release
-echo   build -^> publish -^> git commit + push
+echo   build, then publish, then git commit + push
 echo ============================================
 
-rem 读取当前版本号（与 publish_release.py 同口径；先写临时文件避免引号嵌套）
+rem Read version (same source as publish_release.py; temp file avoids nested quotes)
 set "VER="
 "%PY%\python.exe" -c "import publish_release; open('_ver.tmp','w').write(publish_release.read_version())"
 if exist "_ver.tmp" (
@@ -36,7 +35,7 @@ if not exist "python\autocommit.py" (
     exit /b 1
 )
 
-rem 关闭正在运行的软件，避免 exe 被占用导致打包/复制失败
+rem Close running app so the exe is not locked during build
 tasklist /FI "IMAGENAME eq LogAnalyzer.exe" 2>nul | find /I "LogAnalyzer.exe" >nul
 if not errorlevel 1 (
     echo Closing running LogAnalyzer.exe ...

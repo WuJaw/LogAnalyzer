@@ -2,4 +2,6 @@ build/
 *.spec
 __pycache__/
 *.pyc
-history/
+*.exe.bak
+LogAnalyzer.v*.exe
+*.update.exe

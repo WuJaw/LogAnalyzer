@@ -1758,9 +1758,9 @@ def download_update(url, dest, progress=None, timeout=60, expect_size=0, status=
 
 
 def _write_update_bat(exe_path, new_path, pid, version=None):
-    """生成自替换脚本：等本进程退出 → 旧 exe 存入 history 文件夹 → 新 exe 就位 → 重启 → 删自己。
-    历史版本按版本号命名（history/LogAnalyzer.vX.Y.exe）、只增不覆盖（同名加 .1/.2…），
-    可直接双击运行；用 copy 而非 move 备份，就位失败时老 exe 仍在。返回 bat 路径。"""
+    """生成自替换脚本：等本进程退出 → 旧 exe 按版本留档 → 新 exe 就位 → 重启 → 删自己。
+    历史版本按版本号命名（LogAnalyzer.vX.Y.exe.bak，与主 exe 同目录）、只增不覆盖
+    （同名加 .1/.2…）；用 copy 而非 move 备份，就位失败时老 exe 仍在。返回 bat 路径。"""
     ver = version or VERSION
     bat = os.path.join(tempfile.gettempdir(), '_loganalyzer_update_%d.bat' % pid)
     exe_dir = os.path.dirname(exe_path).replace('\\', '/')
@@ -1769,9 +1769,7 @@ def _write_update_bat(exe_path, new_path, pid, version=None):
         '@echo off',
         'set "OLD=%s"' % exe_path,
         'set "NEW=%s"' % new_path,
-        'set "HDIR=%s/history"' % exe_dir,
-        'set "BASE=%%HDIR%%/LogAnalyzer.v%s.exe"' % ver,
-        'if not exist "%HDIR%" mkdir "%HDIR%"',
+        'set "BASE=%s/LogAnalyzer.v%s.exe.bak"' % (exe_dir, ver),
         'set "BAK=%BASE%"',
         'if not exist "%BAK%" goto backup',
         'set /a N=0',

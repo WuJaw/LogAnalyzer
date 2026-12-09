@@ -976,6 +976,15 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title('LogAnalyzer V%s — 基站单标签丢包分析' % VERSION)
+        # 窗口标题栏图标：打包后从 _MEIPASS 取，源码运行时取脚本同目录
+        try:
+            icon_dir = getattr(sys, '_MEIPASS', BASE)
+            icon_path = os.path.join(icon_dir, 'app.ico')
+            if not os.path.isfile(icon_path):
+                icon_path = os.path.join(BASE, 'app.ico')
+            self.iconbitmap(icon_path)
+        except Exception:
+            pass  # 图标缺失时不影响启动
         # 固定窗口长宽（按用户截图 875x302 含标题栏 → 客户区约 875x264），居中不可拉伸
         sw, sh = _workarea_size((self.winfo_screenwidth(), self.winfo_screenheight()))
         self._win_w, self._win_h = 740, 264

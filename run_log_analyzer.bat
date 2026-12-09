@@ -1,5 +1,5 @@
 @echo off
-title LogAnalyzer V1.0
+title LogAnalyzer
 cd /d "%~dp0"
 
 set "PY=C:\Users\wuergou\AppData\Local\Programs\Python\Python38\python.exe"

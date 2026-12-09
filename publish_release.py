@@ -18,7 +18,7 @@ import os, sys, json, re, getpass, subprocess, urllib.request, urllib.error
 REPO = 'WuJaw/LogAnalyzer'
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, 'net_log_analyzer.py')
-DEFAULT_EXE = os.path.join(HERE, 'LogAnalyzer_V1.0.exe')
+DEFAULT_EXE = os.path.join(HERE, 'LogAnalyzer.exe')
 ASSET_NAME = 'LogAnalyzer.exe'   # 附件名固定，软件靠 API 拿地址，不依赖名字
 
 

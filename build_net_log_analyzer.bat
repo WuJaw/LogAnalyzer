@@ -24,7 +24,7 @@ if not exist "app.ico" (
     exit /b 1
 )
 
-"%PY%\Scripts\pyinstaller.exe" -F -w -n LogAnalyzer_V1.0 -y -i app.ico --add-data "app.ico;." --distpath . net_log_analyzer.py
+"%PY%\Scripts\pyinstaller.exe" -F -w -n LogAnalyzer -y -i app.ico --add-data "app.ico;." --distpath . net_log_analyzer.py
 if errorlevel 1 (
     echo [ERROR] build failed
     pause
@@ -32,5 +32,5 @@ if errorlevel 1 (
 )
 
 echo.
-echo [OK] LogAnalyzer_V1.0.exe built in current folder
+echo [OK] LogAnalyzer.exe built in current folder
 pause

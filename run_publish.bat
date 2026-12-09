@@ -16,7 +16,7 @@ if not exist "%PY%\Scripts\pyinstaller.exe" (
 
 echo.
 echo Rebuilding exe...
-"%PY%\Scripts\pyinstaller.exe" -F -w -n LogAnalyzer_V1.0 -y -i app.ico --add-data "app.ico;." --distpath . net_log_analyzer.py
+"%PY%\Scripts\pyinstaller.exe" -F -w -n LogAnalyzer -y -i app.ico --add-data "app.ico;." --distpath . net_log_analyzer.py
 if errorlevel 1 (
     echo [ERROR] build failed
     pause

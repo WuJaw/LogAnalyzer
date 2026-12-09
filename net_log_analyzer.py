@@ -47,6 +47,12 @@ from tkinter import ttk, filedialog, messagebox
 VERSION = '1.2'
 UPDATE_REPO = 'WuJaw/LogAnalyzer'
 UPDATE_API = 'https://api.github.com/repos/%s/releases/latest' % UPDATE_REPO
+# 国内加速镜像：前缀 + 原始 release URL。按顺序尝试，失败自动切下一个，最后回退 GitHub 原地址。
+# 镜像是第三方服务，可能失效；校验 PE 头 + 大小，防止错误页/旧文件被当成新版本。
+UPDATE_MIRRORS = (
+    'https://gh-proxy.com/',
+    'https://ghfast.top/',
+)
 
 T55 = '55 20 03 57'
 T53 = '53 01 16 51'
@@ -1410,12 +1416,16 @@ class App(tk.Tk):
                 break
             elif kind == 'update_ck':
                 self._apply_update_ck(msg[1])
+            elif kind == 'update_status':
+                self._dl_source = msg[1]
+                self.status.set(msg[1])
             elif kind == 'update_prog':
                 done, total = msg[1], msg[2]
                 self.pb.configure(maximum=max(1, total or 100))
                 self.pb['value'] = done
-                self.status.set('正在下载 %s / %s MB…' % (
-                    round(done / 1048576.0, 1), round((total or done) / 1048576.0, 1)))
+                src = getattr(self, '_dl_source', '')
+                self.status.set('%s — %.1f / %.1f MB' % (
+                    src, done / 1048576.0, (total or done) / 1048576.0))
             elif kind == 'update_dl_done':
                 self._apply_update_done(msg[1], msg[2])
                 break
@@ -1588,11 +1598,15 @@ class App(tk.Tk):
         except Exception as e:
             self._q.put(('update_err', '检查更新失败：%s' % e))
 
-    def _dl_worker(self, url, path):
+    def _dl_worker(self, url, path, size=0):
         def cb(done, total):
             self._q.put(('update_prog', done, total))
+
+        def st(msg):
+            self._q.put(('update_status', msg))
+
         try:
-            n = download_update(url, path, cb)
+            n = download_update(url, path, cb, expect_size=size, status=st)
             self._q.put(('update_dl_done', path, n))
         except Exception as e:
             self._q.put(('update_err', '下载失败：%s' % e))
@@ -1626,7 +1640,8 @@ class App(tk.Tk):
         self.status.set('正在下载 %s…' % info['name'])
         dest = os.path.join(os.path.dirname(os.path.abspath(sys.executable)),
                             '%s.update.exe' % info['name'])
-        threading.Thread(target=self._dl_worker, args=(info['url'], dest), daemon=True).start()
+        threading.Thread(target=self._dl_worker,
+                         args=(info['url'], dest, info['size']), daemon=True).start()
 
     def _apply_update_done(self, path, n):
         self.pb.stop()
@@ -1687,23 +1702,59 @@ def check_update(timeout=15):
                 newer=_ver_key(tag) > _ver_key(VERSION))
 
 
-def download_update(url, dest, progress=None, timeout=180):
-    """流式下载到 dest，progress(done, total) 可选。"""
-    req = urllib.request.Request(url, headers={'User-Agent': 'LogAnalyzer/%s' % VERSION})
+def _valid_exe(path, expect_size):
+    """校验下载结果：必须是 PE 文件(MZ 头)且大小吻合，否则镜像可能返回了错误页/旧文件。"""
+    if not os.path.isfile(path):
+        return False
+    if expect_size and os.path.getsize(path) != expect_size:
+        return False
+    try:
+        with open(path, 'rb') as f:
+            return f.read(2) == b'MZ'
+    except OSError:
+        return False
+
+
+def download_update(url, dest, progress=None, timeout=60, expect_size=0, status=None):
+    """多源下载：依次试国内镜像，最后回退 GitHub 原地址。
+    progress(done, total)；status(msg) 可选，用于显示当前使用的源。
+    每个源下载到 .part 并校验 PE 头 + 大小，失败自动切换，全部失败才抛异常。"""
     tmp = dest + '.part'
-    with urllib.request.urlopen(req, timeout=timeout) as r, open(tmp, 'wb') as f:
-        total = int(r.headers.get('Content-Length') or 0)
-        done = 0
-        while True:
-            chunk = r.read(64 * 1024)
-            if not chunk:
-                break
-            f.write(chunk)
-            done += len(chunk)
-            if progress:
-                progress(done, total)
-    os.replace(tmp, dest)
-    return done
+    urls = [(m + url, m.rstrip('/')) for m in UPDATE_MIRRORS]
+    urls.append((url, 'GitHub'))  # 原地址兜底
+    last_err = None
+    for u, label in urls:
+        if status:
+            status('正在从 %s 下载…' % label)
+        if progress:
+            progress(0, expect_size)  # 换源时进度归零
+        try:
+            req = urllib.request.Request(u, headers={'User-Agent': 'LogAnalyzer/%s' % VERSION})
+            with urllib.request.urlopen(req, timeout=timeout) as r, open(tmp, 'wb') as f:
+                total = int(r.headers.get('Content-Length') or 0) or expect_size
+                done = 0
+                while True:
+                    chunk = r.read(64 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    done += len(chunk)
+                    if progress:
+                        progress(done, total)
+            if not _valid_exe(tmp, expect_size):
+                raise ValueError('下载内容不是有效的 exe（镜像可能返回错误页或旧文件）')
+            os.replace(tmp, dest)
+            if status:
+                status('下载完成（来源：%s）' % label)
+            return done
+        except Exception as e:
+            last_err = e
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+    raise RuntimeError('所有下载源均失败，最后一次错误：%s' % last_err)
 
 
 def _write_update_bat(exe_path, new_path, pid):

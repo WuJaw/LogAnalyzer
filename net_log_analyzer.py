@@ -170,9 +170,58 @@ def _in_period(per, start, end):
 _PERIOD_CACHE = {}
 
 
+def _edge_period(path, tail=False):
+    """只读文件开头或结尾的一小段，返回其中首个/末个时间戳的 period。
+
+    用 seek 读尾部，绝不把上 GB 的轮转日志整篇读进内存。
+    """
+    CHUNK = 65536
+    try:
+        size = os.path.getsize(path)
+        with open(path, 'rb') as f:
+            if tail:
+                f.seek(max(0, size - CHUNK))
+                data = f.read()
+            else:
+                data = f.read(CHUNK)
+    except OSError:
+        return None
+    txt = data.decode('utf-8', 'replace')
+    hits = TS2.findall(txt)
+    if not hits:
+        return None
+    g = [int(x) for x in (hits[-1] if tail else hits[0])]
+    try:
+        return _new_period(g)
+    except Exception:
+        return None
+
+
+def _fill_hours(a, b):
+    """period YYYYMMDD_HH 闭区间逐小时补全。"""
+    if not a or not b:
+        return set()
+    try:
+        t0 = dt.datetime.strptime(a, '%Y%m%d_%H')
+        t1 = dt.datetime.strptime(b, '%Y%m%d_%H')
+    except ValueError:
+        return {a, b}
+    if t1 < t0:
+        t0, t1 = t1, t0
+    out = set()
+    cur = t0
+    while cur <= t1:
+        out.add(cur.strftime('%Y%m%d_%H'))
+        cur += dt.timedelta(hours=1)
+    return out
+
+
 def scan_periods(root):
-    """列出目录下所有可用小时。新格式文件名不含小时，需读时间戳行。
-    结果按 (目录, 新格式文件 mtime) 缓存，目录不变时不重复扫 1GB 日志。
+    """列出目录下所有可用小时（快）。
+
+    - 老格式/COM：文件名自带时段，直接取，不读内容。
+    - 新格式 YYYY-MM-DD.log[.N]：文件名无小时，按修改时间排序后只读
+      首尾两个文件的头尾各 64KB 拿时间戳，中间小时补全。不再逐行扫全文件。
     """
     pers, newfiles = set(), []
     for st, per, path in find_logs(root):
@@ -180,19 +229,18 @@ def scan_periods(root):
             pers.add(per)
         else:
             newfiles.append(path)
-    key = (root, tuple((p, os.path.getmtime(p)) for p in newfiles))
+    if not newfiles:
+        return sorted(pers)
+
+    # 按修改时间排序；mtime 相同（解压/拷贝）时退化为文件名序
+    newfiles = sorted(newfiles, key=lambda p: (os.path.getmtime(p), p))
+    first, last = newfiles[0], newfiles[-1]
+    key = (root, first, os.path.getmtime(first), last, os.path.getmtime(last))
     cached = _PERIOD_CACHE.get(key)
     if cached is None:
-        cached = set()
-        for p in newfiles:
-            with open(p, encoding='utf-8', errors='replace') as f:
-                for line in f:
-                    if not line.startswith(TS2_PREFIX):
-                        continue
-                    mm = TS2.match(line)
-                    if mm:
-                        g = [int(x) for x in mm.groups()]
-                        cached.add(_new_period(g))
+        p_start = _edge_period(first, tail=False) or _edge_period(first, tail=True)
+        p_end = _edge_period(last, tail=True) or _edge_period(last, tail=False)
+        cached = _fill_hours(p_start, p_end)
         _PERIOD_CACHE[key] = cached
     return sorted(pers | cached)
 

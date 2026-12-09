@@ -44,7 +44,7 @@ from tkinter import ttk, filedialog, messagebox
 # ---- 自动更新配置 ----
 # 发布新版：在 GitHub 仓库建 Release，tag 用 v<版本号>，把一个 .exe 作为附件上传。
 # 如果要换专用仓库，只改 UPDATE_REPO 一处即可。
-VERSION = '1.2'
+VERSION = '1.0'
 UPDATE_REPO = 'WuJaw/LogAnalyzer'
 UPDATE_API = 'https://api.github.com/repos/%s/releases/latest' % UPDATE_REPO
 # 国内加速镜像：前缀 + 原始 release URL。按顺序尝试，失败自动切下一个，最后回退 GitHub 原地址。

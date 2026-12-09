@@ -2,6 +2,7 @@ build/
 *.spec
 __pycache__/
 *.pyc
+LogAnalyzer.exe
 *.exe.bak
 LogAnalyzer.v*.exe
 *.update.exe

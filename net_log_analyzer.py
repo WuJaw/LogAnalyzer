@@ -44,7 +44,7 @@ from tkinter import ttk, filedialog, messagebox
 # ---- 自动更新配置 ----
 # 发布新版：在 GitHub 仓库建 Release，tag 用 v<版本号>，把一个 .exe 作为附件上传。
 # 如果要换专用仓库，只改 UPDATE_REPO 一处即可。
-VERSION = '1.0.3'
+VERSION = '1.0.4'
 UPDATE_REPO = 'WuJaw/LogAnalyzer'
 UPDATE_API = 'https://api.github.com/repos/%s/releases/latest' % UPDATE_REPO
 # 国内加速镜像：前缀 + 原始 release URL。按顺序尝试，失败自动切下一个，最后回退 GitHub 原地址。
@@ -464,6 +464,71 @@ def parse_new_file(path, tag, period=None):
     return groups, dict(nline=nline, nframe=nframe, nbad=nbad)
 
 
+# 引擎日志（引擎一天数据）标签行：标签蓝牙定位数据-[时间]来自[ip:port]:3E-len-60-...
+# 帧体：3E len 60 [本端4B][对端4B] n [n×10B 标签块] [3B 尾]
+# 标签块：tag[4] seq[1] kind[1] 保留[4] rssi[1]，字段位置同参考脚本。
+# 与主日志的「原始报文: 3E xx A1 ...」不同，单独解析。
+ENGINE_LINE = re.compile(
+    r'^标签蓝牙定位数据-\[(\d{4})-(\d{2})-(\d{2}) '
+    r'(\d{2}):(\d{2}):(\d{2})\.(\d{3})\]来自\[[\d.]+:\d+\]:([0-9A-Fa-f-]+)')
+
+
+def parse_engine_file(path, tag, period=None):
+    """引擎日志标签解析：返回 {(''.join(基站4B), YYYYMMDD_HH): grp}。
+    grp 同 parse_new_file：rows=[(t,seq,kind,rssi)] / tmin / tmax / nframe。"""
+    want = [int(x, 16) for x in tag.split()]
+    start, end = _period_range(period)
+    groups = {}
+    nline = nframe = nbad = 0
+    with open(path, encoding='utf-8', errors='replace') as f:
+        for line in f:
+            nline += 1
+            if not line.startswith('标签蓝牙定位数据-'):
+                continue
+            m = ENGINE_LINE.match(line)
+            if not m:
+                nbad += 1
+                continue
+            g = [int(x) for x in m.groups()[:7]]
+            per = '%04d%02d%02d_%02d' % (g[0], g[1], g[2], g[3])
+            if (start and per < start) or (end and per > end):
+                continue
+            t = dt.datetime(g[0], g[1], g[2], g[3], g[4], g[5], g[6] * 1000)
+            tk = m.group(8).split('-')
+            if len(tk) < 15 or tk[0] != '3E' or tk[2] != '60':
+                nbad += 1
+                continue
+            try:
+                n = int(tk[11], 16)
+                if len(tk) != 15 + 10 * n:
+                    nbad += 1
+                    continue
+            except ValueError:
+                nbad += 1
+                continue
+            nframe += 1
+            st = ''.join(tk[3:7])          # 本端 4B，无横杠，与标签帧口径一致
+            key = (st, per)
+            grp = groups.get(key)
+            if grp is None:
+                grp = dict(rows=[], tmin=t, tmax=t, nframe=0)
+                groups[key] = grp
+            if t < grp['tmin']:
+                grp['tmin'] = t
+            if t > grp['tmax']:
+                grp['tmax'] = t
+            grp['nframe'] += 1
+            pos = 12
+            for _ in range(n):
+                b = tk[pos:pos + 10]
+                if (int(b[0], 16) == want[0] and int(b[1], 16) == want[1]
+                        and int(b[2], 16) == want[2] and int(b[3], 16) == want[3]):
+                    grp['rows'].append((t, int(b[4], 16), int(b[5], 16),
+                                        i8(int(b[9], 16))))
+                pos += 10
+    return groups, dict(nline=nline, nframe=nframe, nbad=nbad)
+
+
 def expand(rows):
     """seq 流展开：返回 (positions dict a->(t,seq,kind,rssi), gaps)"""
     rows = sorted(rows, key=lambda x: x[0])
@@ -640,9 +705,11 @@ def export_name(res, suffix):
     return '%s_%s%s' % (span, tag, suffix)
 
 
-def analyze(root, cfg, period=None, progress=None):
+def analyze(root, cfg, period=None, progress=None, engine=False, online=None):
     """单标签分析：cfg 由 make_cfg() 生成。period 为单小时字符串或 (起, 止) 范围。
-    progress(done, total) 可选：每解析完一个文件回调一次（供 GUI 进度条用）。"""
+    progress(done, total) 可选：每解析完一个文件回调一次（供 GUI 进度条用）。
+    engine=True 时解析引擎日志的「标签蓝牙定位数据」帧；
+    online 为 {(基站,时段):bool}，False 的段整段剔除（离线不看标签丢包）。"""
     tag = cfg['tag']
     split = cfg.get('split', False)
     start, end = _period_range(period)
@@ -670,7 +737,10 @@ def analyze(root, cfg, period=None, progress=None):
                 if p_first and p_last and (
                         (end and p_first > end) or (start and p_last < start)):
                     return (idx, st, per, None)   # None=跳过
-            parts, mt = parse_new_file(path, tag, period)
+            if engine:
+                parts, mt = parse_engine_file(path, tag, period)
+            else:
+                parts, mt = parse_new_file(path, tag, period)
             return (idx, st, per, ('new', parts, mt))
         # 文件名前缀是 COM 的走串口 hex 日志，数字前缀走 A1 帧日志
         if st.upper().startswith('COM'):
@@ -727,8 +797,12 @@ def analyze(root, cfg, period=None, progress=None):
     meta, S, AGG = {}, {}, {}
     KEYS = {}       # (st, per) -> 紧凑 (圈号,seq)->kind 键集，供互补用
     stations, periods = set(), set()
-    excluded = []   # 覆盖不足 1 小时的段（整段剔除）
+    excluded = []   # 覆盖不足 1 小时 / 基站离线的段（整段剔除）
     for (st, per), g in groups.items():
+        # 在线过滤：心跳完整度不足（离线）的基站时段整段剔除，不算标签丢包
+        if online and online.get((st, per), True) is False:
+            excluded.append((st, per, -1.0))
+            continue
         rows_tag = g['rows']
         cov = ((g['tmax'] - g['tmin']).total_seconds() / 60.0
                if g['tmin'] and g['tmax'] else 0)
@@ -963,6 +1037,16 @@ def analyze_hb(root, period=None, progress=None):
                 excluded=[], selected=period, mode='hb')
 
 
+def hb_online_map(hb_res):
+    """完整度结果 → {(无横杠基站, 时段): 在线bool}。
+    心跳帧基站名带横杠(71-10-01-62)，标签帧无横杠(71100162)，此处统一去掉横杠，
+    供标签分析按「基站×小时」过滤离线段。"""
+    out = {}
+    for (dev, per, _), v in hb_res['S'].items():
+        out[(dev.replace('-', ''), per)] = bool(v.get('online'))
+    return out
+
+
 def subset_hb(res, stations):
     """按勾选基站生成完整度结果副本。"""
     keep = set(stations)
@@ -1012,9 +1096,9 @@ def diagnose(res):
     label = cfg['label']
     lines = []
     if res.get('excluded'):
-        lines.append('【剔除段】以下日志段覆盖不足 1 小时，按规则整段不参与分析：')
+        lines.append('【剔除段】以下日志段整段不参与分析（覆盖不足 1 小时 / 基站心跳离线）：')
         for st, per, cov in res['excluded'][:10]:
-            lines.append('  %s %s : %.1f 分钟' % (st, per, cov))
+            lines.append('  %s %s : %s' % (st, per, '%s' % ('基站离线' if cov < 0 else '%.1f 分钟' % cov)))
         lines.append('')
     abn = [(p, r) for p, r in sorted(res['per_rate'].items()) if (r or 0) > 0.30]
     if abn:
@@ -1104,12 +1188,17 @@ def build_html(res):
         head = '一、%s 标签分 00/06 空口序号缺口（%d 端 + 互补）' % (label, n)
     else:
         head = '一、%s 标签空口序号缺口（%d 端 + 互补）' % (label, n)
+    nexcl = len(res['excluded'])
+    noff = sum(1 for x in res['excluded'] if x[2] < 0)
+    gate = ''
+    if noff:
+        gate = '；其中基站离线剔除 %d 段（心跳完整度不足50%%）' % noff
     A('<div class="sub">分析范围 <b>%s</b>｜快照 <b>%s</b>｜数据源 <b>%s</b>'
-      '（%d 个日志，纳入 %d 端，剔除不满1小时段 %d 个）。'
+      '（%d 个日志，纳入 %d 端，剔除 %d 段%s）。'
       '标签 %s = <b>%s</b>。应收 <b>%s/h</b>。<b class="legend">&gt;5%%</b> 标红。</div>' % (
           html.escape(_range_text(res)),
           dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-          html.escape(res['root']), len(res['files']), n, len(res['excluded']),
+          html.escape(res['root']), len(res['files']), n, nexcl, gate,
           html.escape(label), tag,
           ('%d（kind0 %d + kind6 %d）' % (cfg['rate'], cfg['rate0'], cfg['rate6'])
            if split else str(cfg['rate']))))
@@ -1692,33 +1781,39 @@ class App(tk.Tk):
                 pass
 
     def _analyze_worker(self, root, period):
-        """自动识别模式：含基站心跳指令行→完整度分析；否则识别 55/53 标签丢包。"""
+        """自动识别：含心跳指令行的引擎日志→先算基站在线段，再按 55/53 标签丢包分析；
+        普通日志→直接 55/53 标签丢包分析。两种模式导出的都是标签丢包报表。
+        在线段：心跳完整度 >=50% 的「基站×小时」才算，离线段整段剔除。"""
         try:
             nfiles = len(find_logs(root))
         except Exception:
             nfiles = 0
         mode = detect_mode(root)
-        if mode == 'hb':
-            # 基站心跳完整度：单结果，用 MODE_HB 作 key 复用勾选/导出流程
+        online = None
+        engine = (mode == 'hb')
+        if engine:
+            # 先算基站心跳完整度，得到 {(无横杠基站, 时段): 在线bool}
             try:
-                res = analyze_hb(root, period,
-                                 lambda done, _n: self._q.put(('progress', done, max(1, nfiles))))
-                if res['stations']:
-                    self._q.put(('done_multi', {MODE_HB: res}, []))
-                else:
-                    self._q.put(('done_multi', {}, ['未识别到基站心跳数据']))
+                hb = analyze_hb(root, period,
+                                lambda done, _n: self._q.put(
+                                    ('progress', done // 2 or 1, max(1, nfiles * 2))))
+                online = hb_online_map(hb)
             except Exception as e:
                 self._q.put(('done_multi', {}, ['心跳完整度: %s' % e]))
-            return
-        # 标签丢包模式：55 / 53 各自独立分析，某标签没有完整小时段就跳过
+                return
+        # 标签丢包：55 / 53 各自独立分析，某标签没有完整小时段就跳过
         tags = (T55, T53)
-        total = max(1, nfiles * len(tags))
+        total = max(1, nfiles * len(tags) * (2 if engine else 1))
         results, errs = {}, []
         for idx, tag in enumerate(tags):
             def cb(done, _n, base=idx):
-                self._q.put(('progress', base * nfiles + done, total))
+                offset = base * nfiles
+                if engine:
+                    done = done // 2 + nfiles
+                self._q.put(('progress', offset + done, total))
             try:
-                res = analyze(root, make_cfg(tag), period, cb)
+                res = analyze(root, make_cfg(tag), period, cb,
+                              engine=engine, online=online)
                 if res['stations']:
                     results[tag] = res
             except Exception as e:
@@ -1807,6 +1902,7 @@ class App(tk.Tk):
         nper = max((len(r['periods']) for r in results.values()), default=0)
         nex = max((len(r['excluded']) for r in results.values()), default=0)
         if MODE_HB in results:
+            # 兼容旧结果：直接给完整度提示
             r = results[MODE_HB]
             off = sum(1 for st in r['stations']
                       if r['AGG'].get((st, MODE_HB), {}).get('online', 0)
@@ -1815,8 +1911,14 @@ class App(tk.Tk):
                             '离线(不足半)基站 %d 个。勾选基站后导出。' % (
                                 nfiles, len(stations), nper, off))
         else:
-            self.status.set('完成：识别 %d 个标签，%d 个日志，%d 基站 × %d 个完整小时；剔除不满1小时段 %d 个。勾选基站与标签后导出。' % (
-                len(tags), nfiles, len(stations), nper, nex))
+            extra = ''
+            if any(x[2] < 0 for r in results.values() for x in r['excluded']):
+                noff = sum(1 for r in results.values()
+                           for x in r['excluded'] if x[2] < 0)
+                extra = '；基站离线剔除 %d 段' % noff
+            self.status.set('完成：识别 %d 个标签，%d 个日志，%d 基站 × %d 个完整小时；'
+                            '剔除段 %d 个%s。勾选基站与标签后导出。' % (
+                                len(tags), nfiles, len(stations), nper, nex, extra))
         if errs:
             self.status.set(self.status.get() + ' 跳过：' + '; '.join(errs[:2]))
 
@@ -1941,6 +2043,10 @@ class App(tk.Tk):
             'V1.0.3  新增基站心跳完整度分析（自动识别引擎日志）：\n'
             '        按心跳周期算应收、实收过半算在线，\n'
             '        不满1小时按真实覆盖算，不剔除\n'
+            'V1.0.4  引擎日志改为 55/53 标签丢包分析：\n'
+            '        基站心跳完整度退居过滤条件，\n'
+            '        离线(不足半)的基站时段整段剔除不算丢包，\n'
+            '        在线段按满1小时、固定应收照常统计\n'
         )
         messagebox.showinfo('版本记录', text)
 

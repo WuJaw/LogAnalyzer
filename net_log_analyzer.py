@@ -44,7 +44,7 @@ from tkinter import ttk, filedialog, messagebox
 # ---- 自动更新配置 ----
 # 发布新版：在 GitHub 仓库建 Release，tag 用 v<版本号>，把一个 .exe 作为附件上传。
 # 如果要换专用仓库，只改 UPDATE_REPO 一处即可。
-VERSION = '1.0'
+VERSION = '1.1'
 UPDATE_REPO = 'WuJaw/LogAnalyzer'
 UPDATE_API = 'https://api.github.com/repos/%s/releases/latest' % UPDATE_REPO
 # 国内加速镜像：前缀 + 原始 release URL。按顺序尝试，失败自动切下一个，最后回退 GitHub 原地址。
@@ -618,12 +618,12 @@ def _range_text(res):
 
 
 def export_name(res, suffix):
-    """导出默认名：标签号_起止时段_后缀，起止以用户选择为准。"""
+    """导出默认名：月_日_时to月_日_时 + 标签号 + 后缀，起止以用户选择为准。"""
     tag = re.sub(r'[^0-9A-Za-z]+', '', res['cfg']['label']) or res['cfg']['label']
     def short(p):
         try:
             d, h = p.split('_')
-            return '%s-%s' % (d[4:6], h)
+            return '%s_%s_%s' % (d[4:6], d[6:8], h)
         except Exception:
             return p
     start, end = _period_range(res.get('selected'))
@@ -637,7 +637,7 @@ def export_name(res, suffix):
         span = short(pers[0])
     else:
         span = '%sto%s' % (short(pers[0]), short(pers[-1]))
-    return '%s_%s_%s' % (tag, span, suffix)
+    return '%s_%s%s' % (span, tag, suffix)
 
 
 def analyze(root, cfg, period=None, progress=None):

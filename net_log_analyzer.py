@@ -44,7 +44,7 @@ from tkinter import ttk, filedialog, messagebox
 # ---- 自动更新配置 ----
 # 发布新版：在 GitHub 仓库建 Release，tag 用 v<版本号>，把一个 .exe 作为附件上传。
 # 如果要换专用仓库，只改 UPDATE_REPO 一处即可。
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 UPDATE_REPO = 'WuJaw/LogAnalyzer'
 UPDATE_API = 'https://api.github.com/repos/%s/releases/latest' % UPDATE_REPO
 # 国内加速镜像：前缀 + 原始 release URL。按顺序尝试，失败自动切下一个，最后回退 GitHub 原地址。
@@ -1164,6 +1164,8 @@ class App(tk.Tk):
         self.btn_exit.pack(side='right')
         self.btn_update = ttk.Button(bar, text='检查更新', command=self.on_update)
         self.btn_update.pack(side='right', padx=(0, 8))
+        self.btn_history = ttk.Button(bar, text='版本记录', command=self.on_version_history)
+        self.btn_history.pack(side='right', padx=(0, 8))
 
         # 固定尺寸，窗口在工作区居中
         self.update_idletasks()
@@ -1571,6 +1573,16 @@ class App(tk.Tk):
             messagebox.showerror('导出失败', str(e))
 
     # ---- 自动更新 ----
+    def on_version_history(self):
+        """弹窗显示版本更新记录。"""
+        text = (
+            'LogAnalyzer 版本记录\n'
+            '────────────────────────\n'
+            'V1.0.0  基础版本\n'
+            'V1.0.1  放大柴犬图标；新增版本记录功能\n'
+        )
+        messagebox.showinfo('版本记录', text)
+
     def on_update(self):
         if getattr(self, '_updating', False):
             return

@@ -44,7 +44,7 @@ from tkinter import ttk, filedialog, messagebox
 # ---- 自动更新配置 ----
 # 发布新版：在 GitHub 仓库建 Release，tag 用 v<版本号>，把一个 .exe 作为附件上传。
 # 如果要换专用仓库，只改 UPDATE_REPO 一处即可。
-VERSION = '1.0.1'
+VERSION = '1.0.2'
 UPDATE_REPO = 'WuJaw/LogAnalyzer'
 UPDATE_API = 'https://api.github.com/repos/%s/releases/latest' % UPDATE_REPO
 # 国内加速镜像：前缀 + 原始 release URL。按顺序尝试，失败自动切下一个，最后回退 GitHub 原地址。
@@ -1085,7 +1085,7 @@ class App(tk.Tk):
             pass  # 图标缺失时不影响启动
         # 固定窗口长宽（按用户截图 875x302 含标题栏 → 客户区约 875x264），居中不可拉伸
         sw, sh = _workarea_size((self.winfo_screenwidth(), self.winfo_screenheight()))
-        self._win_w, self._win_h = 740, 264
+        self._win_w, self._win_h = 820, 264
         self.resizable(False, False)
         self.res = None
         self.results = {}           # 自动识别出的标签 -> 分析结果
@@ -1099,16 +1099,19 @@ class App(tk.Tk):
         # 三行输入区：标签列统一宽度、输入框左边缘对齐；分析按钮靠右
         self.frm = ttk.Frame(self)
         self.frm.pack(fill='x', padx=10, pady=(8, 4))
-        ttk.Label(self.frm, text='日志目录:', width=10, anchor='e').pack(side='left')
+        ttk.Label(self.frm, text='日志目录:', width=10, anchor='w').pack(side='left')
         self.dir_var = tk.StringVar(value=os.path.join(BASE, 'logs'))
-        ttk.Entry(self.frm, textvariable=self.dir_var, width=58).pack(side='left', padx=6)
-        ttk.Button(self.frm, text='浏览…', command=self.on_browse).pack(side='left')
+        ttk.Entry(self.frm, textvariable=self.dir_var, width=58).pack(side='left', padx=6, fill='x', expand=True)
+        self.btn_analyze = ttk.Button(self.frm, text='开始分析', command=self.on_analyze)
+        self.btn_analyze.pack(side='right')
+        self.btn_browse = ttk.Button(self.frm, text='浏览…', command=self.on_browse)
+        self.btn_browse.pack(side='right', padx=(0, 8))
         self.dir_var.trace('w', self.on_dir_change)
 
         # 起止时段紧跟日志目录：选完目录立刻看到/修改范围
         self.frm3 = ttk.Frame(self)
         self.frm3.pack(fill='x', padx=10, pady=4)
-        ttk.Label(self.frm3, text='分析时段:', width=10, anchor='e').pack(side='left')
+        ttk.Label(self.frm3, text='分析时段:', width=10, anchor='w').pack(side='left')
         ttk.Label(self.frm3, text='起始:').pack(side='left')
         self.start_var = tk.StringVar(value='全部')
         self.start_cb = ttk.Combobox(self.frm3, textvariable=self.start_var,
@@ -1124,15 +1127,7 @@ class App(tk.Tk):
                   foreground='#5a6b7b').pack(side='left')
         self.after(60, self.refresh_periods)
 
-        self.frm2 = ttk.Frame(self)
-        self.frm2.pack(fill='x', padx=10, pady=(0, 8))
-        ttk.Label(self.frm2, text='标签:', width=10, anchor='e').pack(side='left')
-        ttk.Label(self.frm2, text='自动识别 55 / 53 两个标签',
-                  foreground='#5a6b7b').pack(side='left')
-        self.btn_analyze = ttk.Button(self.frm2, text='开始分析', command=self.on_analyze)
-        self.btn_analyze.pack(side='right')
-
-        self.status = tk.StringVar(value='就绪。填标签号后点「开始分析」，再导出报表查看结果。')
+        self.status = tk.StringVar(value='就绪。选好日志目录后点「开始分析」，再导出报表查看结果。')
         ttk.Label(self, textvariable=self.status, foreground='#34495e').pack(fill='x', padx=10, pady=(0, 4))
         self.pb = ttk.Progressbar(self, orient='horizontal', mode='determinate', maximum=100)
         self.pb.pack(fill='x', padx=10, pady=(0, 6))
@@ -1160,10 +1155,8 @@ class App(tk.Tk):
         self.btn_html.pack(side='left')
         self.btn_csv = ttk.Button(bar, text='导出 CSV', command=self.on_csv)
         self.btn_csv.pack(side='left', padx=8)
-        self.btn_exit = ttk.Button(bar, text='退出', command=self.destroy)
-        self.btn_exit.pack(side='right')
         self.btn_update = ttk.Button(bar, text='检查更新', command=self.on_update)
-        self.btn_update.pack(side='right', padx=(0, 8))
+        self.btn_update.pack(side='right')
         self.btn_history = ttk.Button(bar, text='版本记录', command=self.on_version_history)
         self.btn_history.pack(side='right', padx=(0, 8))
 
@@ -1172,16 +1165,6 @@ class App(tk.Tk):
         x = max(0, (sw - self._win_w) // 2)
         y = max(0, (sh - self._win_h) // 2)
         self.geometry('{}x{}+{}+{}'.format(self._win_w, self._win_h, x, y))
-        # 窗口映射后把「退出」按钮右边缘对齐到「开始分析」按钮右边缘
-        self.after(80, self._align_exit)
-
-    def _align_exit(self):
-        try:
-            ar = self.btn_analyze.winfo_x() + self.btn_analyze.winfo_width()
-            pad = max(0, self._win_w - 20 - ar)
-            self.btn_exit.pack_configure(padx=(0, pad))
-        except Exception:
-            pass
 
     def _show_exports(self, stations, tags):
         """分析完成后列出基站与标签复选框，两者默认都不选中。"""
@@ -1358,7 +1341,7 @@ class App(tk.Tk):
 
     def _set_inputs(self, state):
         """分析期间锁住输入控件，避免结果与界面上的参数不一致。"""
-        for fr in (self.frm, self.frm2, self.frm3):
+        for fr in (self.frm, self.frm3):
             for w in fr.winfo_children():
                 try:
                     w.configure(state=state)
@@ -1580,6 +1563,9 @@ class App(tk.Tk):
             '────────────────────────\n'
             'V1.0.0  基础版本\n'
             'V1.0.1  放大柴犬图标；新增版本记录功能\n'
+            'V1.0.2  调整界面布局：移除标签提示与退出按钮，\n'
+            '        开始分析移至浏览右侧，按钮三列对齐，\n'
+            '        日志目录输入框加宽\n'
         )
         messagebox.showinfo('版本记录', text)
 

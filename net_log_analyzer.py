@@ -1758,45 +1758,60 @@ def download_update(url, dest, progress=None, timeout=60, expect_size=0, status=
 
 
 def _write_update_bat(exe_path, new_path, pid, version=None):
-    """生成自替换脚本：等本进程退出 → 旧 exe 按版本留档 → 新 exe 就位 → 重启 → 删自己。
-    历史版本按版本号命名（LogAnalyzer.vX.Y.exe.bak，与主 exe 同目录）、只增不覆盖
-    （同名加 .1/.2…）；用 copy 而非 move 备份，就位失败时老 exe 仍在。返回 bat 路径。"""
+    """生成自替换脚本：等旧 exe 可独占 → 移到历史备份 → 新 exe 就位 → 重启 → 删自己。
+    关键修复（旧版三文件残留的根因）：
+    1) 不用 PID 判断进程退出（不可靠），改以 `move OLD -> BAK` 是否成功判断——
+       Windows 上运行中的 exe 无法被 move（但能被 copy），故 move 成功即进程真退出。
+    2) giveup 分支绝不 pause（本 bat 以 CREATE_NO_WINDOW 启动，pause 会永久挂起，
+       导致 update.exe / bak 残留），改成写失败日志到 temp 并删自身。
+    3) 新包就位失败时把 BAK 回滚成 OLD，保证主 exe 始终可用。返回 bat 路径。"""
     ver = version or VERSION
-    bat = os.path.join(tempfile.gettempdir(), '_loganalyzer_update_%d.bat' % pid)
+    tmpdir = tempfile.gettempdir()
+    bat = os.path.join(tmpdir, '_loganalyzer_update_%d.bat' % pid)
     exe_dir = os.path.dirname(exe_path).replace('\\', '/')
+    log = '%s/loganalyzer_update_error.log' % tmpdir.replace('\\', '/')
     # 全部用绝对路径，bat 内容只用 ASCII，避免编码问题
     lines = [
         '@echo off',
         'set "OLD=%s"' % exe_path,
         'set "NEW=%s"' % new_path,
         'set "BASE=%s/LogAnalyzer.v%s.exe.bak"' % (exe_dir, ver),
+        'set "LOG=%s"' % log,
         'set "BAK=%BASE%"',
-        'if not exist "%BAK%" goto backup',
+        'if not exist "%BAK%" goto wait',
         'set /a N=0',
         ':next',
         'set /a N+=1',
         'set "BAK=%BASE%.%N%"',
         'if exist "%BAK%" if %N% LSS 99 goto next',
-        ':backup',
-        'set /a TRY=0',
         ':wait',
-        'tasklist /FI "PID eq %d" 2^>nul | find /I "%d" >nul' % (pid, pid),
-        'if errorlevel 1 goto replace',
+        'set /a TRY=0',
+        ':waitloop',
+        'move /Y "%OLD%" "%BAK%" >nul 2^>nul',
+        'if not errorlevel 1 goto install',
         'set /a TRY+=1',
-        'if %TRY% GTR 60 goto giveup',
+        'if %TRY% GTR 90 goto giveup',
         'ping -n 2 127.0.0.1 >nul',
-        'goto wait',
-        ':replace',
-        'copy /Y "%OLD%" "%BAK%" >nul',
-        'if errorlevel 1 goto giveup',
-        'move /Y "%NEW%" "%OLD%" >nul',
-        'if errorlevel 1 goto giveup',
+        'goto waitloop',
+        ':install',
+        'move /Y "%NEW%" "%OLD%" >nul 2^>nul',
+        'if not errorlevel 1 goto done',
+        'move /Y "%BAK%" "%OLD%" >nul 2^>nul',
+        'echo move NEW to OLD failed, rolled back at %DATE% %TIME% > "%LOG%"',
+        'echo OLD=%OLD% >> "%LOG%"',
+        'echo NEW=%NEW% >> "%LOG%"',
+        'del "%~f0"',
+        'exit /b 1',
+        ':done',
         'start "" "%OLD%"',
         'del "%~f0"',
         'exit /b 0',
         ':giveup',
-        'echo Update failed. Please replace the exe manually.',
-        'pause',
+        'echo old exe still locked after timeout at %DATE% %TIME% > "%LOG%"',
+        'echo OLD=%OLD% >> "%LOG%"',
+        'echo NEW=%NEW% >> "%LOG%"',
+        'del "%~f0"',
+        'exit /b 1',
     ]
     with open(bat, 'w', encoding='ascii', newline='\r\n') as f:
         f.write('\r\n'.join(lines) + '\r\n')

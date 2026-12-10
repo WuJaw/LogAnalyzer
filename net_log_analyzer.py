@@ -44,7 +44,7 @@ from tkinter import ttk, filedialog, messagebox
 # ---- 自动更新配置 ----
 # 发布新版：在 GitHub 仓库建 Release，tag 用 v<版本号>，把一个 .exe 作为附件上传。
 # 如果要换专用仓库，只改 UPDATE_REPO 一处即可。
-VERSION = '1.2'
+VERSION = '1.3'
 UPDATE_REPO = 'WuJaw/LogAnalyzer'
 UPDATE_API = 'https://api.github.com/repos/%s/releases/latest' % UPDATE_REPO
 # 国内加速镜像：前缀 + 原始 release URL。按顺序尝试，失败自动切下一个，最后回退 GitHub 原地址。
@@ -1787,16 +1787,16 @@ def _write_update_bat(exe_path, new_path, pid, version=None):
         ':wait',
         'set /a TRY=0',
         ':waitloop',
-        'move /Y "%OLD%" "%BAK%" >nul 2^>nul',
+        'move /Y "%OLD%" "%BAK%" >nul 2>nul',
         'if not errorlevel 1 goto install',
         'set /a TRY+=1',
         'if %TRY% GTR 90 goto giveup',
         'ping -n 2 127.0.0.1 >nul',
         'goto waitloop',
         ':install',
-        'move /Y "%NEW%" "%OLD%" >nul 2^>nul',
+        'move /Y "%NEW%" "%OLD%" >nul 2>nul',
         'if not errorlevel 1 goto done',
-        'move /Y "%BAK%" "%OLD%" >nul 2^>nul',
+        'move /Y "%BAK%" "%OLD%" >nul 2>nul',
         'echo move NEW to OLD failed, rolled back at %DATE% %TIME% > "%LOG%"',
         'echo OLD=%OLD% >> "%LOG%"',
         'echo NEW=%NEW% >> "%LOG%"',

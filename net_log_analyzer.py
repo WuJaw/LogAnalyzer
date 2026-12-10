@@ -44,7 +44,7 @@ from tkinter import ttk, filedialog, messagebox
 # ---- 自动更新配置 ----
 # 发布新版：在 GitHub 仓库建 Release，tag 用 v<版本号>，把一个 .exe 作为附件上传。
 # 如果要换专用仓库，只改 UPDATE_REPO 一处即可。
-VERSION = '1.0.2'
+VERSION = '1.0.3'
 UPDATE_REPO = 'WuJaw/LogAnalyzer'
 UPDATE_API = 'https://api.github.com/repos/%s/releases/latest' % UPDATE_REPO
 # 国内加速镜像：前缀 + 原始 release URL。按顺序尝试，失败自动切下一个，最后回退 GitHub 原地址。
@@ -794,6 +794,188 @@ def analyze(root, cfg, period=None, progress=None):
                 COMP=COMP, KEYS=KEYS, excluded=excluded, selected=period)
 
 
+# ==== 基站心跳完整度模式（自动识别，与单标签丢包模式并存）====
+# 判定口径：应收 = 实际覆盖秒数 / 该基站心跳周期 + 1（N 个点跨 N-1 个间隔）；
+# 完整度 = 实收 / 应收；实收 >= 应收一半（50%）即视为该时段在线/完整。
+# 不满 1 小时按真实覆盖时长算应收，不剔除。周期按各基站心跳间隔众数自动推断。
+HB_KEYWORD = '基站&星链设备心跳指令'
+MODE_HB = '__HB__'
+HB_LINE = re.compile(
+    r'^' + HB_KEYWORD + r'-\[(\d{4})-(\d{2})-(\d{2}) '
+    r'(\d{2}):(\d{2}):(\d{2})\.(\d{3})\]来自\[[\d.]+:\d+\]:([0-9A-F-]+)')
+
+
+def detect_mode(root):
+    """读日志文件开头识别模式：含「基站&星链设备心跳指令」返回 'hb'，否则 'tag'。"""
+    try:
+        files = find_logs(root)
+    except Exception:
+        return 'tag'
+    for _st, _per, path in files[:30]:
+        try:
+            with open(path, 'rb') as fh:
+                head = fh.read(16384).decode('utf-8', 'replace')
+        except OSError:
+            continue
+        if HB_KEYWORD in head:
+            return 'hb'
+    return 'tag'
+
+
+def parse_hb_file(path, period=None):
+    """解析单个日志里的基站心跳指令行。
+    返回 {(dev, YYYYMMDD_HH): dict(n, tmin, tmax, gaps)}；gaps=整数秒间隔计数。"""
+    start, end = _period_range(period)
+    groups = {}
+    with open(path, encoding='utf-8', errors='replace') as f:
+        for line in f:
+            m = HB_LINE.match(line)
+            if not m:
+                continue
+            g = [int(x) for x in m.groups()[:7]]
+            per = '%04d%02d%02d_%02d' % (g[0], g[1], g[2], g[3])
+            if (start and per < start) or (end and per > end):
+                continue
+            parts = m.group(8).split('-')
+            if len(parts) < 7:
+                continue
+            dev = '-'.join(parts[3:7])   # A1 后 4 字节 = 基站设备号
+            cur = dt.datetime(g[0], g[1], g[2], g[3], g[4], g[5], g[6] * 1000)
+            key = (dev, per)
+            grp = groups.get(key)
+            if grp is None:
+                grp = dict(n=0, tmin=cur, tmax=cur, gaps=collections.Counter(), prev=None)
+                groups[key] = grp
+            grp['n'] += 1
+            if cur < grp['tmin']:
+                grp['tmin'] = cur
+            if cur > grp['tmax']:
+                grp['tmax'] = cur
+            prev = grp['prev']
+            if prev is not None:
+                d = (cur - prev).total_seconds()
+                if 1 <= d <= 60:
+                    grp['gaps'][int(round(d))] += 1
+            grp['prev'] = cur
+    for grp in groups.values():
+        grp.pop('prev', None)   # gap 只在单文件内累计，不跨文件
+    return groups
+
+
+def analyze_hb(root, period=None, progress=None):
+    """基站心跳完整度：应收=覆盖秒数/周期+1，实收=心跳条数，完整度=实收/应收。
+    实收过半（>=50%）算在线；不满 1 小时按实际覆盖，不剔除。返回结构与 analyze 对齐。"""
+    files = find_logs(root)
+    if not files:
+        raise ValueError('目录下未找到可识别的 .log 日志：\n%s' % root)
+    total = len(files)
+    nworkers = max(1, min(8, (os.cpu_count() or 2), total))
+    done = [0]
+    lock = threading.Lock()
+
+    def _one(idx, path):
+        return idx, parse_hb_file(path, period)
+
+    def _emit():
+        if not progress:
+            return
+        with lock:
+            done[0] += 1
+            cur = done[0]
+        progress(cur, total)
+
+    results = []
+    if nworkers == 1:
+        for i, (_st, _per, path) in enumerate(files, 1):
+            results.append(_one(i, path))
+            _emit()
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=nworkers) as ex:
+            futs = [ex.submit(_one, i, path)
+                    for i, (_st, _per, path) in enumerate(files, 1)]
+            for fut in concurrent.futures.as_completed(futs):
+                results.append(fut.result())
+                _emit()
+        results.sort(key=lambda x: x[0])
+
+    groups = {}
+    for _idx, payload in results:
+        for key, gp in payload.items():
+            cur = groups.get(key)
+            if cur is None:
+                groups[key] = dict(gp)
+            else:
+                cur['n'] += gp['n']
+                cur['tmin'] = min(cur['tmin'], gp['tmin'])
+                cur['tmax'] = max(cur['tmax'], gp['tmax'])
+                cur['gaps'].update(gp['gaps'])
+    if not groups:
+        raise ValueError('日志里没找到「%s」数据。' % HB_KEYWORD)
+
+    # 按基站推断心跳周期（间隔众数）
+    dev_gaps = collections.defaultdict(collections.Counter)
+    for (dev, per), gp in groups.items():
+        dev_gaps[dev].update(gp['gaps'])
+    all_gaps = collections.Counter()
+    for c in dev_gaps.values():
+        all_gaps.update(c)
+    global_p = all_gaps.most_common(1)[0][0] if all_gaps else 15
+    period_s = {dev: (c.most_common(1)[0][0] if c else global_p)
+                for dev, c in dev_gaps.items()}
+
+    # 应收基准 = 该时段日志的整体覆盖（取该时段所有基站里最长的跨度），
+    # 不能用单个基站自己的跨度——否则基站离线时跨度跟着缩短，缺口被掩盖成 100%。
+    period_cov = {}
+    for (dev, per), gp in groups.items():
+        c = (gp['tmax'] - gp['tmin']).total_seconds()
+        if c > period_cov.get(per, 0):
+            period_cov[per] = c
+
+    meta, S, AGG = {}, {}, {}
+    stations = sorted({dev for dev, per in groups})
+    periods = sorted(period_cov)
+    for dev in stations:
+        p = period_s[dev]
+        for per in periods:
+            cov = period_cov[per]
+            gp = groups.get((dev, per))
+            got = gp['n'] if gp else 0
+            exp = int(round(cov / float(p))) + 1 if cov > 0 else got
+            miss = max(0, exp - got)
+            rate = min(1.0, got / float(exp)) if exp else None
+            online = bool(rate is not None and rate >= 0.5)
+            meta[(dev, per)] = dict(cov=cov / 60.0, period_s=p, nframe=got)
+            S[(dev, per, MODE_HB)] = dict(exp=exp, got=got, miss=miss, rate=rate,
+                                           online=online, period_s=p,
+                                           cov=cov, present=bool(gp))
+    for dev in stations:
+        keys = [(dev, per, MODE_HB) for per in periods if (dev, per, MODE_HB) in S]
+        e = sum(S[k]['exp'] for k in keys)
+        gt = sum(S[k]['got'] for k in keys)
+        AGG[(dev, MODE_HB)] = dict(
+            exp=e, got=gt, miss=max(0, e - gt),
+            rate=min(1.0, gt / float(e)) if e else None,
+            online=sum(1 for k in keys if S[k]['online']), total=len(keys),
+            period_s=period_s.get(dev))
+    cfg = dict(label='心跳完整度', tag=MODE_HB, rate=None, filetag='HB心跳完整度')
+    return dict(root=root, files=files, stations=stations, periods=periods,
+                cfg=cfg, meta=meta, S=S, AGG=AGG, COMP={}, KEYS={},
+                excluded=[], selected=period, mode='hb')
+
+
+def subset_hb(res, stations):
+    """按勾选基站生成完整度结果副本。"""
+    keep = set(stations)
+    if not keep:
+        raise ValueError('请至少勾选一个基站。')
+    out = dict(res)
+    out['stations'] = [st for st in res['stations'] if st in keep]
+    out['S'] = {k: v for k, v in res['S'].items() if k[0] in keep}
+    out['AGG'] = {k: v for k, v in res['AGG'].items() if k[0] in keep}
+    out['meta'] = {k: v for k, v in res['meta'].items() if k[0] in keep}
+    return out
+
+
 def subset_res(res, stations):
     """按勾选基站生成导出用结果副本；互补与逐小时合计按勾选端重算。"""
     keep = set(stations)
@@ -1015,6 +1197,161 @@ def build_html(res):
 
 
 
+def build_html_hb(res):
+    """基站心跳完整度报表：时段行 × 基站列，每格显示完整度% + 少收条数。
+    完整度 >= 50% 视为在线（正常色），< 50% 离线标红。"""
+    stations = res['stations']
+    periods = res['periods']
+    n = len(stations)
+    COLORS = [('#F0FDF4', '#16A34A'), ('#EFF6FF', '#2563EB'),
+              ('#FAF5FF', '#9333EA'), ('#ECFEFF', '#0891B2'),
+              ('#FFF7ED', '#EA580C'), ('#FDF2F8', '#DB2777'),
+              ('#FFFBEB', '#B45309'), ('#F5F3FF', '#6D28D9')]
+    L = []
+    A = L.append
+    A('<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">')
+    A('<title>%s · 基站心跳完整度</title>' % html.escape(os.path.basename(res['root'])))
+    A('<style>')
+    A('body{font-family:"Microsoft YaHei",Arial,sans-serif;font-size:13px;color:#2c3e50;margin:20px;background:#f4f6f9}')
+    A('.wrap{max-width:1400px;margin:0 auto;background:#fff;border-radius:8px;padding:20px 26px}')
+    A('h1{font-size:19px;margin:0 0 6px;color:#22303f}')
+    A('h2.tb{font-size:15px;margin:22px 0 8px;color:#22303f;border-left:4px solid #455a64;padding-left:9px}')
+    A('.sub{font-size:12px;color:#5a6b7b;line-height:1.9;margin-bottom:14px}')
+    A('table{border-collapse:collapse;font-size:12px;background:#fff;width:100%}')
+    A('th,td{border:1px solid #d8e0e8;padding:6px 8px;text-align:center;white-space:nowrap}')
+    A('th.hdr{background:#eef3f8;font-weight:600;color:#34495e}')
+    A('.hour{font-weight:600;background:#fafcfd;color:#22303f}')
+    A('.num{font-variant-numeric:tabular-nums}')
+    A('.lc{display:inline-block;line-height:1.5;font-size:11px}')
+    A('.lc span{display:block}.lc .p{font-variant-numeric:tabular-nums;font-weight:600}')
+    A('.lc .s{color:#5a6b7b;font-size:10px}.lc b{font-variant-numeric:tabular-nums}')
+    A('.hot{color:#c00;font-weight:700}')
+    A('.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;vertical-align:middle}')
+    A('.sep{border-left:2px solid #cbd5e0!important}')
+    A('.tot{background:#263238!important;color:#fff!important;font-weight:600}')
+    A('.note{font-size:12px;color:#5a6b7b;line-height:1.9;background:#f7fafc;border:1px solid #dde6ef;padding:10px 14px;border-radius:5px;margin-top:16px}')
+    A('</style></head><body><div class="wrap">')
+    A('<h1>%s · 基站心跳完整度</h1>' % html.escape(os.path.basename(res['root'])))
+    A('<div class="sub">分析范围 <b>%s</b>｜快照 <b>%s</b>｜数据源 <b>%s</b>'
+      '（%d 个日志，%d 基站 × %d 小时）。'
+      '应收 = 时段覆盖秒数 ÷ 心跳周期 + 1；完整度 = 实收 ÷ 应收；'
+      '<b>实收过半（≥50%%）即算在线</b>，不足半标红。不满 1 小时按真实覆盖算，不剔除。</div>' % (
+          html.escape(_range_text(res)),
+          dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+          html.escape(res['root']), len(res['files']), n, len(periods)))
+    A('<h2 class="tb">一、基站心跳完整度（%d 基站，逐小时）</h2>' % n)
+    A('<table><thead><tr><th class="hdr" rowspan="2">时段</th>')
+    for i, st in enumerate(stations):
+        bg, fg = COLORS[i % len(COLORS)]
+        sep = '' if i == 0 else ' sep'
+        p = res['AGG'][(st, MODE_HB)]['period_s']
+        A('<th colspan="1" class="%s" style="background:%s;color:%s"><span class="dot" style="background:%s"></span>%s<span style="display:block;font-weight:400;font-size:10px">周期 %ds</span></th>' % (
+            sep, bg, fg, fg, html.escape(st), p))
+    A('<th class="hdr sep">全网合计</th></tr><tr>')
+    for i, st in enumerate(stations):
+        bg, fg = COLORS[i % len(COLORS)]
+        sep = '' if i == 0 else ' sep'
+        A('<th class="%s" style="background:%s;color:%s;font-weight:500">完整度%%<span style="display:block;font-weight:400;font-size:10px">实收/应收</span></th>' % (
+            sep, bg, fg))
+    A('<th class="hdr sep">完整度%</th></tr></thead><tbody>')
+
+    def hb_cell(s, bg, fg, sep):
+        if not s:
+            return '<td class="na%s">-</td>' % sep
+        hot = not s['online']
+        pc = 'p hot' if hot else 'p'
+        return ('<td class="num%s" style="background:%s;color:%s"><span class="lc">'
+                '<span class="%s">%s</span>'
+                '<span class="s">收 <b>%d</b>/%d　少 <b>%d</b></span></span></td>' % (
+                    sep, bg, fg, pc, pct(s['rate']), s['got'], s['exp'], s['miss']))
+
+    for per in periods:
+        cov = period_cov = None
+        mt = res['meta'].get((stations[0], per)) if stations else None
+        cov = mt.get('cov', 60) if mt else 60
+        A('<tr><td class="hour">%s（覆盖%d分）</td>' % (fmt_period(per), int(round(cov))))
+        te = tg = 0
+        for i, st in enumerate(stations):
+            bg, fg = COLORS[i % len(COLORS)]
+            sep = '' if i == 0 else ' sep'
+            s = res['S'].get((st, per, MODE_HB))
+            A(hb_cell(s, bg, fg, sep))
+            if s:
+                te += s['exp']
+                tg += s['got']
+        rate = min(1.0, tg / float(te)) if te else None
+        online = rate is not None and rate >= 0.5
+        A('<td class="tot sep">%s<span style="display:block;font-weight:400;font-size:10px">%d/%d 少 %d</span></td>' % (
+            pct(rate), tg, te, max(0, te - tg)))
+        A('</tr>')
+    A('</tbody></table>')
+    # 汇总表
+    A('<h2 class="tb">二、基站全天汇总</h2>')
+    A('<table><thead><tr><th class="hdr">基站</th><th class="hdr">周期</th>'
+      '<th class="hdr">应收</th><th class="hdr">实收</th><th class="hdr">少收</th>'
+      '<th class="hdr">完整度</th><th class="hdr">在线时段</th></tr></thead><tbody>')
+    for st in stations:
+        a = res['AGG'][(st, MODE_HB)]
+        hot = not (a['rate'] is not None and a['rate'] >= 0.5)
+        A('<tr><td class="hour">%s</td><td>%ds</td><td class="num">%d</td>'
+          '<td class="num">%d</td><td class="num %s">%d</td>'
+          '<td class="num %s">%s</td><td class="num">%d/%d</td></tr>' % (
+              html.escape(st), a['period_s'], a['exp'], a['got'],
+              'hot' if hot else '', a['miss'], 'hot' if hot else '',
+              pct(a['rate']), a['online'], a['total']))
+    A('</tbody></table>')
+    A('<div class="note">· 应收基准取该时段日志整体覆盖（满小时约 3585 秒），'
+      '不用单个基站自己的活跃跨度——否则基站离线时跨度缩短、缺口被掩盖成 100%。<br>'
+      '· 少收 = 应收 − 实收；此缺口为<b>基站的上报缺失</b>，不是网络传输丢包。<br>'
+      '· <b>在线判定：实收 ≥ 应收的一半（50%%）即算在线</b>，不足半标红。'
+      '不满 1 小时的时段按真实覆盖秒数算应收，不剔除。</div>')
+    A('</div></body></html>')
+    return '\n'.join(L)
+
+
+def write_csv_hb(res, path):
+    """基站心跳完整度 CSV：汇总 + 逐小时。"""
+    with open(path, 'w', encoding='utf-8-sig', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['类型', '基站', '时段', '周期秒', '应收', '实收', '少收',
+                    '完整度', '在线', '覆盖分钟'])
+        for st in res['stations']:
+            a = res['AGG'][(st, MODE_HB)]
+            on = '是' if (a['rate'] is not None and a['rate'] >= 0.5) else '否'
+            w.writerow(['汇总', st, '-', a['period_s'], a['exp'], a['got'],
+                        a['miss'], pct(a['rate']), '%d/%d' % (a['online'], a['total']), ''])
+        for st in res['stations']:
+            for per in res['periods']:
+                s = res['S'].get((st, per, MODE_HB))
+                if not s:
+                    continue
+                w.writerow(['逐小时', st, per, s['period_s'], s['exp'], s['got'],
+                            s['miss'], pct(s['rate']),
+                            '是' if s['online'] else '否', round(s['cov'] / 60.0, 1)])
+
+
+def export_name_hb(res, suffix):
+    """完整度导出名：月_日_时to月_日_时_心跳完整度+后缀。"""
+    def short(p):
+        try:
+            d, h = p.split('_')
+            return '%s_%s_%s' % (d[4:6], d[6:8], h)
+        except Exception:
+            return p
+    start, end = _period_range(res.get('selected'))
+    pers = sorted(res['periods'])
+    if start or end:
+        span = ('%sto%s' % (short(start), short(end))
+                if start and end and start != end else short(start or end))
+    elif not pers:
+        span = 'all'
+    elif len(pers) == 1:
+        span = short(pers[0])
+    else:
+        span = '%sto%s' % (short(pers[0]), short(pers[-1]))
+    return '%s_%s%s' % (span, '心跳完整度', suffix)
+
+
 def write_csv(res, path):
     cfg = res['cfg']
     tag = cfg['tag']
@@ -1073,7 +1410,7 @@ def _workarea_size(fallback):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title('LogAnalyzer V%s — 基站单标签丢包分析' % VERSION)
+        self.title('LogAnalyzer V%s — 基站日志分析' % VERSION)
         # 窗口标题栏图标：打包后从 _MEIPASS 取，源码运行时取脚本同目录
         try:
             icon_dir = getattr(sys, '_MEIPASS', BASE)
@@ -1193,7 +1530,8 @@ class App(tk.Tk):
         for i, tag in enumerate(tags):
             v = tk.BooleanVar(value=False)
             self.tag_vars[tag] = v
-            ttk.Checkbutton(self.tag_frame, text=tag, variable=v).grid(
+            shown = '心跳完整度' if tag == MODE_HB else tag
+            ttk.Checkbutton(self.tag_frame, text=shown, variable=v).grid(
                 row=i // 4, column=i % 4, sticky='w', padx=4, pady=2)
         if self.tag_vars:
             n = len(self.tag_vars)
@@ -1354,12 +1692,26 @@ class App(tk.Tk):
                 pass
 
     def _analyze_worker(self, root, period):
-        """自动识别 55 / 53：各自独立分析，某标签没有完整小时段就跳过。"""
-        tags = (T55, T53)
+        """自动识别模式：含基站心跳指令行→完整度分析；否则识别 55/53 标签丢包。"""
         try:
             nfiles = len(find_logs(root))
         except Exception:
             nfiles = 0
+        mode = detect_mode(root)
+        if mode == 'hb':
+            # 基站心跳完整度：单结果，用 MODE_HB 作 key 复用勾选/导出流程
+            try:
+                res = analyze_hb(root, period,
+                                 lambda done, _n: self._q.put(('progress', done, max(1, nfiles))))
+                if res['stations']:
+                    self._q.put(('done_multi', {MODE_HB: res}, []))
+                else:
+                    self._q.put(('done_multi', {}, ['未识别到基站心跳数据']))
+            except Exception as e:
+                self._q.put(('done_multi', {}, ['心跳完整度: %s' % e]))
+            return
+        # 标签丢包模式：55 / 53 各自独立分析，某标签没有完整小时段就跳过
+        tags = (T55, T53)
         total = max(1, nfiles * len(tags))
         results, errs = {}, []
         for idx, tag in enumerate(tags):
@@ -1454,8 +1806,17 @@ class App(tk.Tk):
         nfiles = max((len(r['files']) for r in results.values()), default=0)
         nper = max((len(r['periods']) for r in results.values()), default=0)
         nex = max((len(r['excluded']) for r in results.values()), default=0)
-        self.status.set('完成：识别 %d 个标签，%d 个日志，%d 基站 × %d 个完整小时；剔除不满1小时段 %d 个。勾选基站与标签后导出。' % (
-            len(tags), nfiles, len(stations), nper, nex))
+        if MODE_HB in results:
+            r = results[MODE_HB]
+            off = sum(1 for st in r['stations']
+                      if r['AGG'].get((st, MODE_HB), {}).get('online', 0)
+                      < r['AGG'].get((st, MODE_HB), {}).get('total', 0))
+            self.status.set('完成：基站心跳完整度，%d 个日志，%d 基站 × %d 小时；'
+                            '离线(不足半)基站 %d 个。勾选基站后导出。' % (
+                                nfiles, len(stations), nper, off))
+        else:
+            self.status.set('完成：识别 %d 个标签，%d 个日志，%d 基站 × %d 个完整小时；剔除不满1小时段 %d 个。勾选基站与标签后导出。' % (
+                len(tags), nfiles, len(stations), nper, nex))
         if errs:
             self.status.set(self.status.get() + ' 跳过：' + '; '.join(errs[:2]))
 
@@ -1489,7 +1850,10 @@ class App(tk.Tk):
             res = self.results.get(tag)
             if not res:
                 continue
-            sub = res if len(sts) == len(res['stations']) else subset_res(res, sts)
+            if res.get('mode') == 'hb':
+                sub = res if len(sts) == len(res['stations']) else subset_hb(res, sts)
+            else:
+                sub = res if len(sts) == len(res['stations']) else subset_res(res, sts)
             items.append((tag, sub))
         return items or None
 
@@ -1501,14 +1865,16 @@ class App(tk.Tk):
             written = []
             if len(items) == 1:
                 res = items[0][1]
+                name = (export_name_hb(res, '分析.html') if res.get('mode') == 'hb'
+                        else export_name(res, '标签丢包分析.html'))
                 p = filedialog.asksaveasfilename(
                     title='保存 HTML 报表', defaultextension='.html',
-                    initialfile=export_name(res, '标签丢包分析.html'),
+                    initialfile=name,
                     filetypes=[('HTML 文件', '*.html')], initialdir=self.res['root'])
                 if not p:
                     return
                 with open(p, 'w', encoding='utf-8', newline='\n') as f:
-                    f.write(build_html(res))
+                    f.write(build_html_hb(res) if res.get('mode') == 'hb' else build_html(res))
                 written.append(p)
             else:
                 d = filedialog.askdirectory(title='选择 HTML 保存目录',
@@ -1516,9 +1882,11 @@ class App(tk.Tk):
                 if not d:
                     return
                 for tag, res in items:
-                    p = os.path.join(d, export_name(res, '标签丢包分析.html'))
+                    name = (export_name_hb(res, '分析.html') if res.get('mode') == 'hb'
+                            else export_name(res, '标签丢包分析.html'))
+                    p = os.path.join(d, name)
                     with open(p, 'w', encoding='utf-8', newline='\n') as f:
-                        f.write(build_html(res))
+                        f.write(build_html_hb(res) if res.get('mode') == 'hb' else build_html(res))
                     written.append(p)
             self.status.set('HTML 已导出 %d 份：%s' % (
                 len(written), '；'.join(os.path.basename(x) for x in written[:3])))
@@ -1533,13 +1901,15 @@ class App(tk.Tk):
             written = []
             if len(items) == 1:
                 res = items[0][1]
+                name = (export_name_hb(res, '明细.csv') if res.get('mode') == 'hb'
+                        else export_name(res, '标签丢包明细.csv'))
                 p = filedialog.asksaveasfilename(
                     title='保存 CSV', defaultextension='.csv',
-                    initialfile=export_name(res, '标签丢包明细.csv'),
+                    initialfile=name,
                     filetypes=[('CSV 文件', '*.csv')], initialdir=self.res['root'])
                 if not p:
                     return
-                write_csv(res, p)
+                (write_csv_hb(res, p) if res.get('mode') == 'hb' else write_csv(res, p))
                 written.append(p)
             else:
                 d = filedialog.askdirectory(title='选择 CSV 保存目录',
@@ -1547,8 +1917,10 @@ class App(tk.Tk):
                 if not d:
                     return
                 for tag, res in items:
-                    p = os.path.join(d, export_name(res, '标签丢包明细.csv'))
-                    write_csv(res, p)
+                    name = (export_name_hb(res, '明细.csv') if res.get('mode') == 'hb'
+                            else export_name(res, '标签丢包明细.csv'))
+                    p = os.path.join(d, name)
+                    (write_csv_hb(res, p) if res.get('mode') == 'hb' else write_csv(res, p))
                     written.append(p)
             self.status.set('CSV 已导出 %d 份：%s' % (
                 len(written), '；'.join(os.path.basename(x) for x in written[:3])))
@@ -1566,6 +1938,9 @@ class App(tk.Tk):
             'V1.0.2  调整界面布局：移除标签提示与退出按钮，\n'
             '        开始分析移至浏览右侧，按钮三列对齐，\n'
             '        日志目录输入框加宽\n'
+            'V1.0.3  新增基站心跳完整度分析（自动识别引擎日志）：\n'
+            '        按心跳周期算应收、实收过半算在线，\n'
+            '        不满1小时按真实覆盖算，不剔除\n'
         )
         messagebox.showinfo('版本记录', text)
 

@@ -35,7 +35,7 @@ LogAnalyzer — 基站日志单标签丢包分析（GUI）
     53 用并集键数对比固定 900/h。互补丢包率反映标签是否真丢，单端缺口多为
     分集接收差异。
 """
-import os, re, sys, csv, glob, html, datetime as dt, collections
+import os, re, sys, csv, glob, html, math, datetime as dt, collections
 import threading, queue, json, subprocess, tempfile, concurrent.futures
 import urllib.request, urllib.error
 import tkinter as tk
@@ -44,7 +44,7 @@ from tkinter import ttk, filedialog, messagebox
 # ---- 自动更新配置 ----
 # 发布新版：在 GitHub 仓库建 Release，tag 用 v<版本号>，把一个 .exe 作为附件上传。
 # 如果要换专用仓库，只改 UPDATE_REPO 一处即可。
-VERSION = '1.0.4'
+VERSION = '1.0.5'
 UPDATE_REPO = 'WuJaw/LogAnalyzer'
 UPDATE_API = 'https://api.github.com/repos/%s/releases/latest' % UPDATE_REPO
 # 国内加速镜像：前缀 + 原始 release URL。按顺序尝试，失败自动切下一个，最后回退 GitHub 原地址。
@@ -606,10 +606,23 @@ def stat(rows, cfg):
     kinds = collections.Counter(v[2] for v in pos.values())
     # 只保留 RSSI 求和与计数，供上层汇总用；不再把逐包明细常驻内存
     sigsum = nsig = sigsum0 = nsig0 = sigsum6 = nsig6 = 0
+    # 按分钟聚合 RSSI：minute -> [sum, count]，供信号强度折线图用。
+    # 只留 60 个桶/小时/站，内存可忽略；保存 sum+count 便于跨基站加权合并。
+    sigmin = {}
     for v in pos.values():
         r = v[3]
         sigsum += r
         nsig += 1
+        try:
+            mi = v[0].minute
+            b = sigmin.get(mi)
+            if b is None:
+                sigmin[mi] = [r, 1]
+            else:
+                b[0] += r
+                b[1] += 1
+        except Exception:
+            pass
         if split and v[2] == 0:
             sigsum0 += r
             nsig0 += 1
@@ -626,7 +639,7 @@ def stat(rows, cfg):
         return dict(exp=exp, got=got, miss=exp - got,
                     rate=(exp - got) / exp if exp else None, sig=sig,
                     kinds=dict(sorted(kinds.items())), gaps=gaps,
-                    sigsum=sigsum, nsig=nsig,
+                    sigsum=sigsum, nsig=nsig, sigmin=sigmin,
                     sigsum0=sigsum0, nsig0=nsig0,
                     sigsum6=sigsum6, nsig6=nsig6,
                     exp0=exp0, got0=k0, miss0=exp0 - k0,
@@ -641,7 +654,7 @@ def stat(rows, cfg):
         return dict(exp=exp, got=got, miss=exp - got,
                     rate=(exp - got) / exp if exp else None, sig=sig,
                     kinds=dict(sorted(kinds.items())), gaps=gaps,
-                    sigsum=sigsum, nsig=nsig)
+                    sigsum=sigsum, nsig=nsig, sigmin=sigmin)
 
 
 def pct(v):
@@ -1476,6 +1489,190 @@ def write_csv(res, path):
                         c['exp'], c['got'], c['miss'], pct(c['rate']), ''] + ext)
 
 
+# ==== 信号强度报表（每分钟平均 RSSI，每小时一张折线图，每标签一条线）====
+SIG_COLORS = ['#EA580C', '#2563EB', '#16A34A', '#9333EA', '#0891B2', '#DB2777',
+              '#B45309', '#6D28D9']
+
+
+def export_name_sig(items, suffix='信号强度.html'):
+    """信号强度报表为多标签合并导出，文件名不带单一标签号。"""
+    res = items[0][1]
+
+    def short(p):
+        try:
+            d, h = p.split('_')
+            return '%s_%s_%s' % (d[4:6], d[6:8], h)
+        except Exception:
+            return p
+
+    start, end = _period_range(res.get('selected'))
+    pers = sorted({p for _t, r in items for p in r['periods']})
+    if start or end:
+        span = ('%sto%s' % (short(start), short(end))
+                if start and end and start != end else short(start or end))
+    elif not pers:
+        span = 'all'
+    elif len(pers) == 1:
+        span = short(pers[0])
+    else:
+        span = '%sto%s' % (short(pers[0]), short(pers[-1]))
+    return '%s_%s' % (span, suffix)
+
+
+def _sig_series(items, per):
+    """某小时：{tag: {minute: 平均RSSI}}；跨勾选基站按包数加权合并。"""
+    series = {}
+    for tag, res in items:
+        acc = {}
+        for st in res['stations']:
+            s = res['S'].get((st, per, tag))
+            if not s:
+                continue
+            for mi, (sm, cnt) in s.get('sigmin', {}).items():
+                b = acc.get(mi)
+                if b is None:
+                    acc[mi] = [sm, cnt]
+                else:
+                    b[0] += sm
+                    b[1] += cnt
+        series[tag] = {mi: sm / float(cnt) for mi, (sm, cnt) in acc.items() if cnt}
+    return series
+
+
+def _sig_chart_svg(per, series, tags, ymin, ymax):
+    """单小时折线图：横轴 0-59 分，纵轴 RSSI(dBm)，每标签一条线。"""
+    W, H = 1100, 280
+    L, R, T, B = 66, 24, 30, 46
+    pw, ph = W - L - R, H - T - B
+
+    def X(mi):
+        return L + pw * mi / 59.0
+
+    def Y(v):
+        return T + ph * (ymax - v) / float(ymax - ymin)
+
+    o = ['<svg viewBox="0 0 %d %d" width="100%%" role="img" '
+         'aria-label="%s 每分钟平均信号强度">' % (W, H, html.escape(fmt_period(per)))]
+    # 水平网格 + Y 刻度
+    for i in range(6):
+        v = ymin + (ymax - ymin) * i / 5.0
+        y = Y(v)
+        o.append('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="#e3e9ef" stroke-width="1"/>'
+                 % (L, y, W - R, y))
+        o.append('<text x="%d" y="%.1f" text-anchor="end" font-size="11" fill="#7a8794">%d</text>'
+                 % (L - 9, y + 4, int(round(v))))
+    # 垂直网格 + X 刻度（每 5 分钟）
+    for mi in range(0, 60, 5):
+        x = X(mi)
+        o.append('<line x1="%.1f" y1="%d" x2="%.1f" y2="%.1f" stroke="#eef2f6" stroke-width="1"/>'
+                 % (x, T, x, T + ph))
+        o.append('<text x="%.1f" y="%d" text-anchor="middle" font-size="11" fill="#7a8794">%d</text>'
+                 % (x, H - B + 18, mi))
+    o.append('<text x="%d" y="%d" text-anchor="middle" font-size="11" fill="#5a6b7b">分钟（整点 00~59）</text>'
+             % (L + pw / 2, H - 6))
+    o.append('<text x="14" y="%d" text-anchor="middle" font-size="11" fill="#5a6b7b" '
+             'transform="rotate(-90 14 %d)">RSSI (dBm)</text>' % (T + ph / 2, T + ph / 2))
+    # 每个标签一条折线；缺分钟则断开
+    for idx, tag in enumerate(tags):
+        d = series.get(tag, {})
+        color = SIG_COLORS[idx % len(SIG_COLORS)]
+        segs, cur = [], []
+        for mi in range(60):
+            if mi in d:
+                cur.append((X(mi), Y(d[mi]), mi, d[mi]))
+            else:
+                if cur:
+                    segs.append(cur)
+                    cur = []
+        if cur:
+            segs.append(cur)
+        for seg in segs:
+            if len(seg) >= 2:
+                pts = ' '.join('%.1f,%.1f' % (p[0], p[1]) for p in seg)
+                o.append('<polyline points="%s" fill="none" stroke="%s" stroke-width="2" '
+                         'stroke-linejoin="round"/>' % (pts, color))
+            for x, y, mi, val in seg:
+                o.append('<circle cx="%.1f" cy="%.1f" r="2.6" fill="%s"><title>%s · %02d分 %.1f dBm</title></circle>'
+                         % (x, y, color, html.escape(tag), mi, val))
+    o.append('</svg>')
+    return '\n'.join(o)
+
+
+def build_signal_html(items):
+    """信号强度报表：每小时一张折线图，每个导出标签占一条线。
+    items = [(tag, res), ...]，res 已按勾选基站做过子集。"""
+    if not items:
+        raise ValueError('没有可导出的信号强度数据。')
+    base = items[0][1]
+    periods = sorted({p for _t, r in items for p in r['periods']})
+    tags = [t for t, _r in items]
+
+    series_by_per = {}
+    allv = []
+    for per in periods:
+        ss = _sig_series(items, per)
+        series_by_per[per] = ss
+        for tag in tags:
+            allv.extend(ss.get(tag, {}).values())
+    if allv:
+        lo, hi = min(allv), max(allv)
+    else:
+        lo, hi = -95.0, -45.0
+    ymin = int(math.floor((lo - 3) / 5.0) * 5)
+    ymax = int(math.ceil((hi + 3) / 5.0) * 5)
+    if ymax - ymin < 10:
+        ymin -= 5
+        ymax += 5
+
+    L = []
+    A = L.append
+    A('<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">')
+    A('<title>%s · 信号强度报表</title>' % html.escape(os.path.basename(base['root'])))
+    A('<style>')
+    A('body{font-family:"Microsoft YaHei",Arial,sans-serif;font-size:13px;color:#2c3e50;margin:20px;background:#f4f6f9}')
+    A('.wrap{max-width:1200px;margin:0 auto;background:#fff;border-radius:8px;padding:20px 26px}')
+    A('h1{font-size:19px;margin:0 0 6px;color:#22303f}')
+    A('h2.tb{font-size:15px;margin:22px 0 10px;color:#22303f;border-left:4px solid #455a64;padding-left:9px}')
+    A('h3.per{font-size:13px;margin:20px 0 6px;color:#34495e;font-weight:600}')
+    A('.sub{font-size:12px;color:#5a6b7b;line-height:1.9;margin-bottom:12px}')
+    A('.chart{border:1px solid #e3e9ef;border-radius:6px;padding:8px 10px 4px;background:#fcfdfe}')
+    A('.legend{display:flex;flex-wrap:wrap;gap:14px;margin:10px 0 4px;font-size:12px}')
+    A('.legend span{display:inline-flex;align-items:center;gap:6px}')
+    A('.legend i{width:16px;height:3px;border-radius:2px;display:inline-block}')
+    A('.note{font-size:12px;color:#5a6b7b;line-height:1.9;background:#f7fafc;border:1px solid #dde6ef;'
+      'padding:10px 14px;border-radius:5px;margin-top:18px}')
+    A('</style></head><body><div class="wrap">')
+    A('<h1>%s · 信号强度报表</h1>' % html.escape(os.path.basename(base['root'])))
+    A('<div class="sub">分析范围 <b>%s</b>｜快照 <b>%s</b>｜数据源 <b>%s</b>。'
+      '每小时一张图，横轴为小时内分钟（00~59），纵轴为每分钟平均 RSSI（dBm），'
+      '每个勾选标签一条折线（跨勾选基站按包数加权）。</div>' % (
+          html.escape(_range_text(base)),
+          dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+          html.escape(base['root'])))
+    A('<div class="legend">')
+    for idx, tag in enumerate(tags):
+        res = next(r for t, r in items if t == tag)
+        label = res['cfg'].get('label') or tag
+        A('<span><i style="background:%s"></i>%s（%s）</span>' % (
+            SIG_COLORS[idx % len(SIG_COLORS)], html.escape(label), html.escape(tag)))
+    A('</div>')
+    A('<h2 class="tb">一、每小时信号强度（每分钟平均 RSSI）</h2>')
+    if not periods:
+        A('<div class="note">没有覆盖满 1 小时的结果段，无法绘制信号强度曲线。</div>')
+    for per in periods:
+        A('<h3 class="per">%s</h3>' % html.escape(fmt_period(per)))
+        A('<div class="chart">')
+        A(_sig_chart_svg(per, series_by_per[per], tags, ymin, ymax))
+        A('</div>')
+    A('<div class="note">· 每分钟平均 RSSI = 该分钟内实收包 RSSI 的算术平均；'
+      '某标签某分钟无实收包则该点留空、折线断开。<br>'
+      '· 勾选多个基站时，同一分钟按各站实收包数加权合并，反映该标签的整体接收强度。<br>'
+      '· RSSI 越接近 0 越强，建议 ≥ -60 dBm；信号裕量不足会导致空口漏包。<br>'
+      '· 不满 1 小时的日志段整段剔除，不参与绘图。</div>')
+    A('</div></body></html>')
+    return '\n'.join(L)
+
+
 def _workarea_size(fallback):
     """Windows 工作区尺寸（不含任务栏）；非 Windows / 取值失败回退到传入的屏幕尺寸。"""
     try:
@@ -1581,6 +1778,8 @@ class App(tk.Tk):
         self.btn_html.pack(side='left')
         self.btn_csv = ttk.Button(bar, text='导出 CSV', command=self.on_csv)
         self.btn_csv.pack(side='left', padx=8)
+        self.btn_sig = ttk.Button(bar, text='信号强度', command=self.on_signal)
+        self.btn_sig.pack(side='left')
         self.btn_update = ttk.Button(bar, text='检查更新', command=self.on_update)
         self.btn_update.pack(side='right')
         self.btn_history = ttk.Button(bar, text='版本记录', command=self.on_version_history)
@@ -1756,6 +1955,7 @@ class App(tk.Tk):
         self.btn_analyze.configure(state='disabled')
         self.btn_html.configure(state='disabled')
         self.btn_csv.configure(state='disabled')
+        self.btn_sig.configure(state='disabled')
         self._set_inputs('disabled')
         self.status.set('正在扫描日志…')
         self.pb.stop()
@@ -1875,6 +2075,7 @@ class App(tk.Tk):
         self.btn_analyze.configure(state='normal')
         self.btn_html.configure(state='normal')
         self.btn_csv.configure(state='normal')
+        self.btn_sig.configure(state='normal')
         self._set_inputs('normal')
 
     def _on_done(self, res, tag):
@@ -2029,6 +2230,31 @@ class App(tk.Tk):
         except Exception as e:
             messagebox.showerror('导出失败', str(e))
 
+    def on_signal(self):
+        """信号强度报表：所有勾选标签合到一份 HTML，每小时一图、每标签一条折线。"""
+        items = self._export_items()
+        if not items:
+            return
+        # MODE_HB 无逐包 RSSI 序列，跳过并提示
+        items = [(t, r) for t, r in items if t != MODE_HB]
+        if not items:
+            messagebox.showwarning('提示', '基站心跳完整度结果没有逐包 RSSI，无法绘制信号强度曲线。')
+            return
+        try:
+            name = export_name_sig(items)
+            p = filedialog.asksaveasfilename(
+                title='保存信号强度报表', defaultextension='.html',
+                initialfile=name, filetypes=[('HTML 文件', '*.html')],
+                initialdir=self.res['root'])
+            if not p:
+                return
+            with open(p, 'w', encoding='utf-8', newline='\n') as f:
+                f.write(build_signal_html(items))
+            self.status.set('信号强度报表已导出：%s（%d 标签 × %d 小时）' % (
+                os.path.basename(p), len(items), max(len(r['periods']) for _t, r in items)))
+        except Exception as e:
+            messagebox.showerror('导出失败', str(e))
+
     # ---- 自动更新 ----
     def on_version_history(self):
         """弹窗显示版本更新记录。"""
@@ -2047,6 +2273,9 @@ class App(tk.Tk):
             '        基站心跳完整度退居过滤条件，\n'
             '        离线(不足半)的基站时段整段剔除不算丢包，\n'
             '        在线段按满1小时、固定应收照常统计\n'
+            'V1.0.5  新增「信号强度」报表：每小时一张折线图，\n'
+            '        导出的每个标签占一条线，纵轴为每分钟\n'
+            '        平均 RSSI，多基站按包数加权合并\n'
         )
         messagebox.showinfo('版本记录', text)
 
